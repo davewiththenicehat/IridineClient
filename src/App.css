@@ -1,0 +1,145 @@
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: #101010;
+  color: #e8e8e8;
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.client {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: #101010;
+}
+
+.text-window {
+  flex: 1;
+  overflow-y: auto;
+  padding: 16px;
+  font-size: 16px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.line {
+  margin-bottom: 4px;
+  max-width: 100%;
+}
+
+.command-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid #333;
+  background: #181818;
+  padding: 10px 12px;
+}
+
+.prompt {
+  color: #58d68d;
+  font-weight: bold;
+}
+
+.command-bar input {
+  flex: 1;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: #f2f2f2;
+  font: inherit;
+}
+
+.line-system {
+  color: #9ca3af;
+}
+
+.line-command {
+  color: #58d68d;
+}
+
+.line-game {
+  color: #f2f2f2;
+}
+
+.line-error {
+  color: #ff6b6b;
+}
+
+.top-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid #333;
+  background: #181818;
+  padding: 8px 12px;
+  font-size: 14px;
+}
+
+.status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: #d1d5db;
+}
+
+.status-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+}
+
+.status-connected {
+  background: #58d68d;
+}
+
+.status-disconnected {
+  background: #ff6b6b;
+}
+
+.menu-button {
+  border: 1px solid #333;
+  background: #222;
+  color: #e8e8e8;
+  font: inherit;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.menu-button:hover {
+  background: #2c2c2c;
+}
+
+.connection-menu {
+  position: absolute;
+  top: 38px;
+  right: 12px;
+  z-index: 10;
+  min-width: 260px;
+  border: 1px solid #333;
+  background: #181818;
+  color: #e8e8e8;
+  padding: 10px;
+  line-height: 1.5;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 45%);
+}
+
+.line-error {
+  color: #ff6b6b;
+}
+
+.input-mode-label {
+  color: #9ca3af;
+  border-left: 1px solid #333;
+  padding-left: 8px;
+  text-transform: capitalize;
+}
