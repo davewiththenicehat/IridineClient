@@ -33,6 +33,21 @@ body {
 .line {
   margin-bottom: 4px;
   max-width: 100%;
+  white-space: pre-wrap;
+}
+
+.line-game hr {
+  border: 0;
+  border-top: 1px solid #555;
+  margin: 8px 0;
+}
+
+.formatted-pre {
+  white-space: pre-wrap;
+}
+
+.formatted-center {
+  text-align: center;
 }
 
 .command-bar {

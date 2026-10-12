@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./App.css";
@@ -30,6 +30,121 @@ type ServerOutput = {
   text: string;
   input_mode: InputMode | null;
 };
+
+const gameColors: Record<string, string> = {
+  aqua: "aqua",
+  averagepurple: "#9370a8",
+  averagevioletred: "#c45a7a",
+  black: "black",
+  blue: "blue",
+  brown: "#a52a2a",
+  burlywood: "burlywood",
+  cadetblue: "cadetblue",
+  chocolate: "chocolate",
+  coral: "coral",
+  cyan: "cyan",
+  darkblue: "darkblue",
+  darkfuscia: "#8b008b",
+  darkgoldenrod: "darkgoldenrod",
+  darkgray: "darkgray",
+  darkgreen: "darkgreen",
+  darkorange: "darkorange",
+  darkorchid: "darkorchid",
+  darkseagreen: "darkseagreen",
+  darkturquoise: "darkturquoise",
+  deepred: "#8b0000",
+  firebrick: "firebrick",
+  forestgreen: "forestgreen",
+  gold: "gold",
+  green: "green",
+  hotpink: "hotpink",
+  indigo: "indigo",
+  khaki: "khaki",
+  lawngreen: "lawngreen",
+  lightsteelblue: "lightsteelblue",
+  loveapple: "#ff355e",
+  olivedrab: "olivedrab",
+  orange: "orange",
+  orangered: "orangered",
+  peachpuff: "peachpuff",
+  peru: "peru",
+  powderblue: "powderblue",
+  purple: "purple",
+  red: "red",
+  rosybrown: "rosybrown",
+  seagreen: "seagreen",
+  sienna: "sienna",
+  slateblue: "slateblue",
+  tan: "tan",
+  thistle: "thistle",
+  white: "white",
+  yellowgreen: "yellowgreen",
+  "#000000": "#000000",
+  "#0020ff": "#0020ff",
+  "#00cd20": "#00cd20",
+  "#7cfc00": "#7cfc00",
+  "#e12000": "#e12000",
+  "#ff9b00": "#ff9b00",
+  "#ffd700": "#ffd700",
+  "#ff69b4": "#ff69b4",
+};
+
+function colorFromElement(element: Element, inheritedColor: string | undefined) {
+  const color = element.getAttribute("color")?.trim().toLowerCase();
+  if (!color) return inheritedColor;
+
+  // The client currently uses a dark background, so game-black needs a
+  // readable light rendering. Keep this decision here for future themes.
+  if (color === "black" || color === "#000000") return "#f2f2f2";
+
+  // TEC normally sends a CSS color value (often a hex code). Accept any
+  // browser-valid color so new game colors work without a client update.
+  if (CSS.supports("color", color)) return color;
+
+  // Keep aliases for TEC color names that are not standard CSS names.
+  return gameColors[color] ?? inheritedColor;
+}
+
+function renderTextNode(node: Node, inheritedColor?: string): ReactNode {
+  if (node.nodeType === Node.TEXT_NODE) {
+    return node.textContent;
+  }
+
+  if (node.nodeType !== Node.ELEMENT_NODE) return null;
+
+  const element = node as Element;
+  const tag = element.tagName.toLowerCase();
+  const color = colorFromElement(element, inheritedColor);
+  const children = Array.from(element.childNodes).map((child, index) => (
+    <span key={index}>{renderTextNode(child, color)}</span>
+  ));
+
+  if (tag === "br") return <br />;
+  if (tag === "hr") return <hr />;
+  if (tag === "pre") return <div className="formatted-pre">{children}</div>;
+  if (tag === "center") return <div className="formatted-center">{children}</div>;
+
+  return color ? (
+    <span style={{ color }}>{children}</span>
+  ) : (
+    <>{children}</>
+  );
+}
+
+function renderGameText(text: string): ReactNode {
+  // TEC occasionally emits adjacent closing font tags. They carry no
+  // additional meaning, so normalize them before the browser parses the
+  // fragment.
+  const normalizedText = text
+    .replace(/<\/font>(\s*)<\/font>/gi, "</font>$1")
+    // Stream chunks can contain the closing half of a <pre> block only.
+    // Preserve that boundary instead of letting the HTML parser discard it.
+    .replace(/<\/pre>/gi, "<br />");
+  const document = new DOMParser().parseFromString(normalizedText, "text/html");
+  return Array.from(document.body.childNodes).map((node, index) => (
+    <span key={index}>{renderTextNode(node)}</span>
+  ));
+}
 
 function App() {
   const [lines, setLines] = useState<OutputLine[]>([
@@ -263,7 +378,7 @@ function App() {
       <section className="text-window">
         {lines.map((line, index) => (
           <div key={index} className={`line line-${line.kind}`}>
-            {line.text}
+            {line.kind === "game" ? renderGameText(line.text) : line.text}
           </div>
         ))}
 
