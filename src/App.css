@@ -197,6 +197,149 @@ body {
   background: #094771;
 }
 
+.dropdown-check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 14px;
+  color: #e8e8e8;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.dropdown-check:hover {
+  background: #2a2d2e;
+}
+
+.raw-window {
+  position: absolute;
+  inset: 72px 24px 72px;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border: 1px solid #454545;
+  background: #111;
+  box-shadow: 0 12px 36px rgb(0 0 0 / 60%);
+}
+
+.raw-window-page {
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #111;
+  color: #e8e8e8;
+}
+
+.raw-window-page .raw-content {
+  min-height: 0;
+}
+
+.raw-window-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #d4d4d4;
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.raw-window-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid #333;
+  background: #202020;
+  padding: 8px 12px;
+  font-weight: 700;
+}
+
+.raw-window-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.raw-window-actions button {
+  border: 1px solid #444;
+  background: #2a2a2a;
+  color: #eee;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.raw-window-actions button:hover {
+  background: #094771;
+}
+
+.raw-content {
+  flex: 1;
+  overflow: auto;
+  margin: 0;
+  padding: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #d4d4d4;
+}
+
+.raw-receive,
+.raw-send {
+  display: block;
+}
+
+.raw-receive {
+  color: #d4d4d4;
+}
+
+.raw-send {
+  color: #58d68d;
+}
+
+.line-timestamp {
+  color: #777;
+}
+
+.log-settings-window {
+  inset: 25% 25%;
+  min-height: 220px;
+}
+
+.log-settings-window .raw-window-header > button {
+  border: 1px solid #444;
+  background: #2a2a2a;
+  color: #eee;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
+.log-settings-body {
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px;
+  color: #d4d4d4;
+}
+
+.settings-enabled {
+  font-weight: 700;
+}
+
+.log-path {
+  border: 1px solid #444;
+  background: #181818;
+  color: #d4d4d4;
+  padding: 8px;
+  font: inherit;
+}
+
+.log-settings-body p {
+  color: #999;
+  font-size: 13px;
+}
+
+
 .line-error {
   color: #ff6b6b;
 }

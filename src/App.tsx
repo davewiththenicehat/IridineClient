@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import "./App.css";
 
 type LineKind = "system" | "command" | "game" | "error";
@@ -29,6 +30,21 @@ type CommandResult = {
 type ServerOutput = {
   text: string;
   input_mode: InputMode | null;
+};
+
+type RawStreamEvent = {
+  direction: "Receive" | "Send";
+  text: string;
+  timestamp_ms: number;
+};
+
+type LoggingSettings = {
+  raw_enabled: boolean;
+  screen_enabled: boolean;
+  raw_timestamps: boolean;
+  screen_timestamps: boolean;
+  raw_folder: string;
+  screen_folder: string;
 };
 
 const gameColors: Record<string, string> = {
@@ -146,7 +162,16 @@ function renderGameText(text: string): ReactNode {
   ));
 }
 
-function App() {
+function screenLogText(line: OutputLine): string {
+  if (line.kind !== "game") return line.text;
+  const normalized = line.text.replace(/<\/font>(\s*)<\/font>/gi, "</font>$1");
+  const document = new DOMParser().parseFromString(normalized, "text/html");
+  return document.body.textContent ?? line.text;
+}
+
+function ClientApp() {
+  const defaultRawFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Raw";
+  const defaultScreenFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Screen";
   const [lines, setLines] = useState<OutputLine[]>([
     { kind: "system", text: "Iridine client started." },
     { kind: "system", text: "Auto-connecting..." },
@@ -158,12 +183,23 @@ function App() {
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus | null>(null);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
-  const [loggingEnabled, setLoggingEnabled] = useState(false);
+  const [rawStream, setRawStream] = useState<RawStreamEvent[]>([]);
+  const [showRawStream, setShowRawStream] = useState(false);
+  const [logSettings, setLogSettings] = useState<"screen" | "raw" | null>(null);
+  const [rawTimestamps, setRawTimestamps] = useState(() => localStorage.getItem("iridine.rawTimestamps") === "true");
+  const [displayTimestamps, setDisplayTimestamps] = useState(() => localStorage.getItem("iridine.displayTimestamps") === "true");
+  const [screenLogTimestamps, setScreenLogTimestamps] = useState(() => localStorage.getItem("iridine.screenLogTimestamps") === "true");
+  const [rawFolder] = useState(() => localStorage.getItem("iridine.rawFolder") || defaultRawFolder);
+  const [screenFolder] = useState(() => localStorage.getItem("iridine.screenFolder") || defaultScreenFolder);
+  const [screenLoggingEnabled, setScreenLoggingEnabled] = useState(() => localStorage.getItem("iridine.screenEnabled") === "true");
+  const [rawLoggingEnabled, setRawLoggingEnabled] = useState(() => localStorage.getItem("iridine.rawEnabled") === "true");
   const [inputMode, setInputMode] = useState<InputMode>("command");
   const [listenerReady, setListenerReady] = useState(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const autoConnectStartedRef = useRef(false);
+  const loggedLineCountRef = useRef(0);
+  const lineTimestampsRef = useRef<Record<number, number>>({});
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -196,12 +232,41 @@ function App() {
       setListenerReady(true);
     });
 
+    const unlistenRaw = listen<RawStreamEvent>("raw-stream", (event) => {
+      setRawStream((current) => [...current, event.payload]);
+    });
+
     return () => {
       active = false;
       unlisten?.();
+      unlistenRaw.then((cleanup) => cleanup());
       setListenerReady(false);
     };
   }, []);
+
+  useEffect(() => {
+    invoke("save_logging_settings", {
+      settings: {
+        raw_enabled: rawLoggingEnabled,
+        screen_enabled: screenLoggingEnabled,
+        raw_timestamps: rawTimestamps,
+        screen_timestamps: screenLogTimestamps,
+        raw_folder: rawFolder,
+        screen_folder: screenFolder,
+      } satisfies LoggingSettings,
+    }).catch(() => undefined);
+  }, [rawLoggingEnabled, screenLoggingEnabled, rawTimestamps, screenLogTimestamps, rawFolder, screenFolder]);
+
+  useEffect(() => {
+    if (lines.length < loggedLineCountRef.current) {
+      loggedLineCountRef.current = 0;
+    }
+    const newLines = lines.slice(loggedLineCountRef.current);
+    newLines.forEach((line) => {
+      void invoke("append_screen_log", { text: screenLogText(line) });
+    });
+    loggedLineCountRef.current = lines.length;
+  }, [lines]);
 
   useEffect(() => {
     if (!listenerReady) return;
@@ -339,19 +404,25 @@ function App() {
     return "Enter command...";
   }
 
-  function toggleLogging() {
-    setLoggingEnabled((enabled) => {
-      const nextEnabled = !enabled;
-      setLines((currentLines) => [
-        ...currentLines,
-        {
-          kind: "system",
-          text: `Logging ${nextEnabled ? "enabled" : "disabled"}.`,
-        },
-      ]);
-      return nextEnabled;
-    });
-    setOpenMenu(null);
+  function saveRawTimestamps(enabled: boolean) {
+    setRawTimestamps(enabled);
+    localStorage.setItem("iridine.rawTimestamps", String(enabled));
+  }
+
+  function saveDisplayTimestamps(enabled: boolean) {
+    setDisplayTimestamps(enabled);
+    localStorage.setItem("iridine.displayTimestamps", String(enabled));
+  }
+
+  function saveScreenLogTimestamps(enabled: boolean) {
+    setScreenLogTimestamps(enabled);
+    localStorage.setItem("iridine.screenLogTimestamps", String(enabled));
+  }
+
+  function formatTimestamp(timestamp: number) {
+    const date = new Date(timestamp);
+    const base = date.toISOString().replace("T", " ").replace("Z", "");
+    return base;
   }
 
   return (
@@ -398,13 +469,20 @@ function App() {
                   <button type="button" className="dropdown-action" onClick={() => { setLines([]); setOpenMenu(null); }}>
                     Clear output
                   </button>
+                  <label className="dropdown-check"><input type="checkbox" checked={displayTimestamps} onChange={(event) => saveDisplayTimestamps(event.target.checked)} /> Display timestamps</label>
                 </div>
               )}
 
               {openMenu === menu.key && menu.key === "tools" && (
                 <div className="dropdown-menu">
-                  <button type="button" className="dropdown-action" onClick={toggleLogging}>
-                    <span>{loggingEnabled ? "✓" : ""}</span> Logging
+                  <button type="button" className="dropdown-action" onClick={() => { openRawStreamWindow(); setOpenMenu(null); }}>
+                    Raw stream window
+                  </button>
+                  <button type="button" className="dropdown-action" onClick={() => { setLogSettings("screen"); setOpenMenu(null); }}>
+                    Screen Log
+                  </button>
+                  <button type="button" className="dropdown-action" onClick={() => { setLogSettings("raw"); setOpenMenu(null); }}>
+                    Raw Log
                   </button>
                 </div>
               )}
@@ -417,6 +495,7 @@ function App() {
       <section className="text-window">
         {lines.map((line, index) => (
           <div key={index} className={`line line-${line.kind}`}>
+            {displayTimestamps && <span className="line-timestamp">[{formatTimestamp(lineTimestampsRef.current[index] ?? (lineTimestampsRef.current[index] = Date.now()))}] </span>}
             {line.kind === "game" ? renderGameText(line.text) : line.text}
           </div>
         ))}
@@ -454,8 +533,125 @@ function App() {
           autoFocus
         />
       </form>
+
+      {showRawStream && (
+        <section className="raw-window" aria-label="Raw Stream">
+          <div className="raw-window-header">
+            <span>Raw Stream</span>
+            <div className="raw-window-actions">
+              <button type="button" onClick={() => navigator.clipboard.writeText(rawStream.map((entry) => `${entry.direction}: ${entry.text}`).join(""))}>Copy all</button>
+              <button type="button" onClick={() => setRawStream([])}>Clear</button>
+              <button type="button" onClick={() => setShowRawStream(false)}>Close</button>
+            </div>
+          </div>
+          <pre className="raw-content">{rawStream.map((entry, index) => (
+            <span key={index} className={entry.direction === "Receive" ? "raw-receive" : "raw-send"}>
+              {rawTimestamps ? `[${formatTimestamp(entry.timestamp_ms)}] ` : ""}{entry.direction}: {entry.text}
+            </span>
+          ))}</pre>
+        </section>
+      )}
+
+      {logSettings && (
+        <section className="raw-window log-settings-window" aria-label={`${logSettings} log settings`}>
+          <div className="raw-window-header">
+            <span>{logSettings === "raw" ? "Raw Log" : "Screen Log"}</span>
+            <button type="button" onClick={() => setLogSettings(null)}>Close</button>
+          </div>
+          <div className="log-settings-body">
+            <label className="settings-enabled"><input type="checkbox" checked={logSettings === "raw" ? rawLoggingEnabled : screenLoggingEnabled} onChange={(event) => {
+              const enabled = event.target.checked;
+              if (logSettings === "raw") { setRawLoggingEnabled(enabled); localStorage.setItem("iridine.rawEnabled", String(enabled)); }
+              else { setScreenLoggingEnabled(enabled); localStorage.setItem("iridine.screenEnabled", String(enabled)); }
+            }} /> Enabled</label>
+            <label>Log folder</label>
+            <input className="log-path" value={logSettings === "raw" ? rawFolder : screenFolder} readOnly />
+            <label className="dropdown-check"><input type="checkbox" checked={logSettings === "raw" ? rawTimestamps : screenLogTimestamps} onChange={(event) => logSettings === "raw" ? saveRawTimestamps(event.target.checked) : saveScreenLogTimestamps(event.target.checked)} /> Provide timestamps</label>
+            <p>{logSettings === "raw" ? "Raw Send and Receive data is written to one file for the session." : "This log mirrors the processed text shown on screen."}</p>
+          </div>
+        </section>
+      )}
     </main>
   );
+}
+
+function openRawStreamWindow() {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    window.open("?window=raw-stream", "iridine-raw-stream", "width=900,height=650,resizable=yes");
+    return;
+  }
+
+  const existing = WebviewWindow.getByLabel("raw-stream");
+  existing.then((window) => {
+    if (window) {
+      void window.show();
+      void window.setFocus();
+      return;
+    }
+
+    const rawWindow = new WebviewWindow("raw-stream", {
+      title: "Iridine Raw Stream",
+      url: "/index.html?window=raw-stream",
+      width: 900,
+      height: 650,
+      minWidth: 500,
+      minHeight: 300,
+      resizable: true,
+    });
+    rawWindow.once("tauri://error", (event) => console.error("Raw stream window error", event));
+  }).catch((error) => console.error("Could not open raw stream window", error));
+}
+
+function RawStreamWindow() {
+  const [entries, setEntries] = useState<RawStreamEvent[]>([]);
+  const [timestamps, setTimestamps] = useState(false);
+  const [autoScroll, setAutoScroll] = useState(true);
+  const rawContentRef = useRef<HTMLPreElement | null>(null);
+
+  useEffect(() => {
+    let cleanup: (() => void) | undefined;
+    invoke<RawStreamEvent[]>("get_raw_history").then((history) => setEntries(history)).catch(() => undefined);
+    listen<RawStreamEvent>("raw-stream", (event) => {
+      setEntries((current) => [...current, event.payload]);
+    }).then((unlisten) => { cleanup = unlisten; });
+    return () => cleanup?.();
+  }, []);
+
+  useEffect(() => {
+    if (autoScroll) {
+      rawContentRef.current?.scrollTo({ top: rawContentRef.current.scrollHeight });
+    }
+  }, [entries, autoScroll]);
+
+  return (
+    <main className="raw-window-page">
+      <header className="raw-window-header">
+        <span>Raw Stream</span>
+        <div className="raw-window-actions">
+          <label className="raw-window-toggle"><input type="checkbox" checked={timestamps} onChange={(event) => setTimestamps(event.target.checked)} /> Timestamps</label>
+          <label className="raw-window-toggle"><input type="checkbox" checked={autoScroll} onChange={(event) => setAutoScroll(event.target.checked)} /> Autoscrolling</label>
+          <button type="button" onClick={() => navigator.clipboard.writeText(entries.map((entry) => `${entry.direction}: ${entry.text}`).join(""))}>Copy all</button>
+          <button type="button" onClick={() => setEntries([])}>Clear</button>
+        </div>
+      </header>
+      <pre ref={rawContentRef} className="raw-content">{entries.map((entry, index) => (
+        <span key={index} className={entry.direction === "Receive" ? "raw-receive" : "raw-send"}>
+          {timestamps ? `[${formatRawTimestamp(entry.timestamp_ms)}] ` : ""}{entry.direction}: {entry.text}
+        </span>
+      ))}</pre>
+    </main>
+  );
+}
+
+function formatRawTimestamp(timestamp: number) {
+  return new Date(timestamp).toISOString().replace("T", " ").replace("Z", "");
+}
+
+function App() {
+  if (new URLSearchParams(window.location.search).get("window") === "raw-stream") {
+    return <RawStreamWindow />;
+  }
+  return <ClientApp />;
 }
 
 export default App;

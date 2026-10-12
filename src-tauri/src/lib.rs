@@ -1,9 +1,12 @@
 use reqwest::cookie::{CookieStore, Jar};
-use serde::Serialize;
+use chrono::Local;
+use serde::{Deserialize, Serialize};
 use std::{
+    fs::{self, OpenOptions},
     io::{ErrorKind, Read, Write},
     net::TcpStream,
     sync::{Arc, Mutex},
+    sync::OnceLock,
     thread,
     time::Duration,
 };
@@ -59,13 +62,128 @@ fn input_mode_for_phase(phase: LoginPhase) -> String {
 }
 
 fn emit_output(app: &AppHandle, text: impl Into<String>, input_mode: Option<String>) {
+    let text = text.into();
     let _ = app.emit(
         "game-output",
         ServerOutput {
-            text: text.into(),
+            text,
             input_mode,
         },
     );
+}
+
+#[derive(Serialize, Clone)]
+struct RawStreamEvent {
+    direction: String,
+    text: String,
+    timestamp_ms: i64,
+}
+
+fn log_directory() -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+        .join("Documents")
+        .join("Iridine Client")
+        .join("Logs")
+}
+
+static RAW_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+static SCREEN_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+static RAW_HISTORY: OnceLock<Mutex<Vec<RawStreamEvent>>> = OnceLock::new();
+static LOGGING_SETTINGS: OnceLock<Mutex<LoggingSettings>> = OnceLock::new();
+
+#[derive(Clone, Serialize, Deserialize)]
+struct LoggingSettings {
+    raw_enabled: bool,
+    screen_enabled: bool,
+    raw_timestamps: bool,
+    screen_timestamps: bool,
+    raw_folder: String,
+    screen_folder: String,
+}
+
+fn default_logging_settings() -> LoggingSettings {
+    let root = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\David".to_string());
+    LoggingSettings { raw_enabled: false, screen_enabled: false, raw_timestamps: false, screen_timestamps: false, raw_folder: format!("{}\\Documents\\Iridine Client\\Logs\\Raw", root), screen_folder: format!("{}\\Documents\\Iridine Client\\Logs\\Screen", root) }
+}
+
+fn logging_settings() -> &'static Mutex<LoggingSettings> {
+    LOGGING_SETTINGS.get_or_init(|| {
+        let settings = fs::read_to_string(log_directory().join("logging-settings.json"))
+            .ok().and_then(|value| serde_json::from_str(&value).ok())
+            .unwrap_or_else(default_logging_settings);
+        Mutex::new(settings)
+    })
+}
+
+fn log_raw(app: &AppHandle, direction: &str, text: &str) {
+    let settings = logging_settings().lock().map(|value| value.clone()).unwrap_or_else(|_| default_logging_settings());
+    let timestamp = Local::now();
+    let timestamp_ms = timestamp.timestamp_millis();
+    let event = RawStreamEvent {
+        direction: direction.to_string(),
+        text: text.to_string(),
+        timestamp_ms,
+    };
+    RAW_HISTORY.get_or_init(|| Mutex::new(Vec::new())).lock().map(|mut history| {
+        history.push(event.clone());
+        let excess = history.len().saturating_sub(5000);
+        if excess > 0 { history.drain(..excess); }
+    }).ok();
+    let _ = app.emit("raw-stream", event.clone());
+
+    if !settings.raw_enabled { return; }
+
+    let directory = log_directory();
+    if fs::create_dir_all(&directory).is_ok() {
+        let path = RAW_LOG_PATH.get_or_init(|| {
+            let raw_directory = std::path::PathBuf::from(&settings.raw_folder);
+            let _ = fs::create_dir_all(&raw_directory);
+            raw_directory.join(format!("Iridine_RawLog_{}.log", timestamp.format("%Y-%m-%d_%H-%M-%S")))
+        });
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            if settings.raw_timestamps { let _ = writeln!(file, "[{}] {}\n{}", timestamp.format("%Y-%m-%d %H:%M:%S%.3f"), direction, text); }
+            else { let _ = writeln!(file, "{}\n{}", direction, text); }
+        }
+    }
+}
+
+#[tauri::command]
+fn get_raw_history() -> Vec<RawStreamEvent> {
+    RAW_HISTORY.get_or_init(|| Mutex::new(Vec::new())).lock().map(|history| history.clone()).unwrap_or_default()
+}
+
+fn log_screen(text: &str) {
+    let settings = logging_settings().lock().map(|value| value.clone()).unwrap_or_else(|_| default_logging_settings());
+    if !settings.screen_enabled { return; }
+    let directory = std::path::PathBuf::from(&settings.screen_folder);
+    if fs::create_dir_all(&directory).is_err() { return; }
+    let path = SCREEN_LOG_PATH.get_or_init(|| directory.join(format!("Iridine_ScreenLog_{}.log", Local::now().format("%Y-%m-%d_%H-%M-%S"))));
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        if settings.screen_timestamps { let _ = writeln!(file, "[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S"), text); }
+        else { let _ = writeln!(file, "{}", text); }
+    }
+}
+
+#[tauri::command]
+fn save_logging_settings(settings: LoggingSettings) -> Result<(), String> {
+    let directory = log_directory();
+    fs::create_dir_all(&directory).map_err(|error| format!("Could not create log settings folder: {}", error))?;
+    let json = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
+    fs::write(directory.join("logging-settings.json"), json).map_err(|error| error.to_string())?;
+    *logging_settings().lock().map_err(|_| "Could not update logging settings.".to_string())? = settings;
+    Ok(())
+}
+
+#[tauri::command]
+fn get_logging_settings() -> LoggingSettings {
+    logging_settings().lock().map(|value| value.clone()).unwrap_or_else(|_| default_logging_settings())
+}
+
+#[tauri::command]
+fn append_screen_log(text: String) {
+    log_screen(&text);
 }
 
 fn send_raw(stream: &mut TcpStream, text: &str) -> Result<(), String> {
@@ -153,6 +271,8 @@ fn start_reader_thread(
                 Ok(bytes_read) => {
                     let text = String::from_utf8_lossy(&buffer[..bytes_read]).to_string();
 
+                    log_raw(&app, "Receive", &text);
+
                     emit_output(&app, text.clone(), None);
 
                     if text.contains("Login:") {
@@ -162,10 +282,12 @@ fn start_reader_thread(
                             .unwrap_or(false);
 
                         if !authenticated {
+                            let handshake = format!("{}\n", SKOTOS_HANDSHAKE);
                             let _ = send_raw(
                                 &mut reader_stream,
-                                &format!("{}\n", SKOTOS_HANDSHAKE),
+                                &handshake,
                             );
+                            log_raw(&app, "Send", &handshake);
 
                             if let Ok(mut phase) = login_phase.lock() {
                                 *phase = LoginPhase::WaitingForSecret;
@@ -312,7 +434,11 @@ fn get_connection_status(state: tauri::State<ClientState>) -> Result<ConnectionS
 }
 
 #[tauri::command]
-fn send_command(command: String, state: tauri::State<ClientState>) -> Result<CommandResult, String> {
+fn send_command(
+    app: AppHandle,
+    command: String,
+    state: tauri::State<ClientState>,
+) -> Result<CommandResult, String> {
     let mut stream_guard = state
         .stream
         .lock()
@@ -391,10 +517,9 @@ fn send_command(command: String, state: tauri::State<ClientState>) -> Result<Com
             let hash_input = format!("{}{}NONE", username, auth_key);
             let login_hash = format!("{:x}", md5::compute(hash_input));
 
-            send_raw(
-                stream,
-                &format!("USER {}\nSECRET NONE\nHASH {}\n", username, login_hash),
-            )?;
+            let login_data = format!("USER {}\nSECRET NONE\nHASH {}\n", username, login_hash);
+            send_raw(stream, &login_data)?;
+            log_raw(&app, "Send", &login_data);
 
             {
                 let mut phase_guard = state
@@ -411,7 +536,9 @@ fn send_command(command: String, state: tauri::State<ClientState>) -> Result<Com
             })
         }
         _ => {
-            send_raw(stream, &format!("{}\n", command))?;
+            let command_data = format!("{}\n", command);
+            send_raw(stream, &command_data)?;
+            log_raw(&app, "Send", &command_data);
 
             Ok(CommandResult {
                 text: String::new(),
@@ -434,7 +561,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             connect_to_game,
             get_connection_status,
-            send_command
+            send_command,
+            save_logging_settings,
+            get_logging_settings,
+            append_screen_log
+            ,get_raw_history
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
