@@ -157,7 +157,8 @@ function App() {
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus | null>(null);
-  const [showConnectionMenu, setShowConnectionMenu] = useState(false);
+  const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const [loggingEnabled, setLoggingEnabled] = useState(false);
   const [inputMode, setInputMode] = useState<InputMode>("command");
   const [listenerReady, setListenerReady] = useState(false);
 
@@ -338,41 +339,79 @@ function App() {
     return "Enter command...";
   }
 
+  function toggleLogging() {
+    setLoggingEnabled((enabled) => {
+      const nextEnabled = !enabled;
+      setLines((currentLines) => [
+        ...currentLines,
+        {
+          kind: "system",
+          text: `Logging ${nextEnabled ? "enabled" : "disabled"}.`,
+        },
+      ]);
+      return nextEnabled;
+    });
+    setOpenMenu(null);
+  }
+
   return (
     <main className="client">
       <header className="top-bar">
-        <div className="status">
-          <span
-            className={
-              connectionStatus?.connected
-                ? "status-dot status-connected"
-                : "status-dot status-disconnected"
-            }
-          />
+        <div className="menu-bar">
+          {[
+            { label: "Connection", key: "connection" },
+            { label: "View", key: "view" },
+            { label: "Tools", key: "tools" },
+          ].map((menu) => (
+            <div className="menu-item" key={menu.key}>
+              <button
+                type="button"
+                className={`menu-button ${openMenu === menu.key ? "menu-button-active" : ""}`}
+                onClick={() => setOpenMenu((current) => (current === menu.key ? null : menu.key))}
+              >
+                {menu.key === "connection" && (
+                  <span
+                    className={
+                      connectionStatus?.connected
+                        ? "menu-status-dot status-connected"
+                        : "menu-status-dot status-disconnected"
+                    }
+                  />
+                )}
+                {menu.label}
+              </button>
 
-          <span>
-            {connectionStatus?.connected ? "Connected" : "Disconnected"}
-          </span>
+              {openMenu === menu.key && menu.key === "connection" && (
+                <div className="dropdown-menu">
+                  <div className="menu-info">Host: {connectionStatus?.host ?? "Unknown"}</div>
+                  <div className="menu-info">Port: {connectionStatus?.port ?? "Unknown"}</div>
+                  <div className="menu-info">Status: {connectionStatus?.message ?? "Unknown"}</div>
+                  <div className="menu-info">Input: {inputMode}</div>
+                  <button type="button" className="dropdown-action" onClick={() => { refreshConnectionStatus(); setOpenMenu(null); }}>
+                    Refresh status
+                  </button>
+                </div>
+              )}
 
-          <span className="input-mode-label">{inputMode}</span>
+              {openMenu === menu.key && menu.key === "view" && (
+                <div className="dropdown-menu">
+                  <button type="button" className="dropdown-action" onClick={() => { setLines([]); setOpenMenu(null); }}>
+                    Clear output
+                  </button>
+                </div>
+              )}
+
+              {openMenu === menu.key && menu.key === "tools" && (
+                <div className="dropdown-menu">
+                  <button type="button" className="dropdown-action" onClick={toggleLogging}>
+                    <span>{loggingEnabled ? "✓" : ""}</span> Logging
+                  </button>
+                </div>
+              )}
+            </div>
+          ))}
         </div>
 
-        <button
-          type="button"
-          className="menu-button"
-          onClick={() => setShowConnectionMenu((current) => !current)}
-        >
-          Connection
-        </button>
-
-        {showConnectionMenu && (
-          <div className="connection-menu">
-            <div>Host: {connectionStatus?.host ?? "Unknown"}</div>
-            <div>Port: {connectionStatus?.port ?? "Unknown"}</div>
-            <div>Status: {connectionStatus?.message ?? "Unknown"}</div>
-            <div>Input: {inputMode}</div>
-          </div>
-        )}
       </header>
 
       <section className="text-window">
