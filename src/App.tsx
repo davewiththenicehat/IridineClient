@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -46,6 +46,66 @@ type LoggingSettings = {
   raw_folder: string;
   screen_folder: string;
 };
+
+type CompassDirection = "north" | "northeast" | "east" | "southeast" | "south" | "southwest" | "west" | "northwest" | "up" | "down";
+
+const compassDirections: { id: CompassDirection; label: string; short: string }[] = [
+  { id: "north", label: "North", short: "N" },
+  { id: "northeast", label: "Northeast", short: "NE" },
+  { id: "east", label: "East", short: "E" },
+  { id: "southeast", label: "Southeast", short: "SE" },
+  { id: "south", label: "South", short: "S" },
+  { id: "southwest", label: "Southwest", short: "SW" },
+  { id: "west", label: "West", short: "W" },
+  { id: "northwest", label: "Northwest", short: "NW" },
+  { id: "up", label: "Up", short: "U" },
+  { id: "down", label: "Down", short: "D" },
+];
+
+type CompassExits = Record<CompassDirection, boolean>;
+
+const emptyCompassExits = (): CompassExits => ({
+  north: false, northeast: false, east: false, southeast: false,
+  south: false, southwest: false, west: false, northwest: false,
+  up: false, down: false,
+});
+
+function parseSkoot7(text: string): CompassExits | null {
+  if (!/^\s*SKOOT\s+7\b/i.test(text)) return null;
+
+  const exits = emptyCompassExits();
+  const directionNames: Record<string, CompassDirection> = {
+    n: "north", ne: "northeast", e: "east", se: "southeast", s: "south",
+    sw: "southwest", w: "west", nw: "northwest", u: "up", d: "down",
+    north: "north", northeast: "northeast", east: "east", southeast: "southeast",
+    south: "south", southwest: "southwest", west: "west", northwest: "northwest",
+    up: "up", down: "down",
+  };
+
+  // SKOOT 7 is a comma-separated stream of direction,show|hide pairs.
+  for (const match of text.matchAll(/,?([a-z]+)\s*,\s*(show|hide)\b/gi)) {
+    const direction = directionNames[match[1].toLowerCase()];
+    if (direction) exits[direction] = match[2].toLowerCase() === "show";
+  }
+
+  return exits;
+}
+
+function filterSkoot7Lines(text: string): { visibleText: string; exits: CompassExits | null } {
+  const visibleLines: string[] = [];
+  let exits: CompassExits | null = null;
+
+  for (const line of text.split(/\r?\n/)) {
+    const lineExits = parseSkoot7(line);
+    if (lineExits) {
+      exits = lineExits;
+    } else {
+      visibleLines.push(line);
+    }
+  }
+
+  return { visibleText: visibleLines.join("\n"), exits };
+}
 
 const gameColors: Record<string, string> = {
   aqua: "aqua",
@@ -162,6 +222,80 @@ function renderGameText(text: string): ReactNode {
   ));
 }
 
+function CompassModule({ exits, onMove }: { exits: CompassExits; onMove: (direction: CompassDirection) => void }) {
+  const [collapsed, setCollapsed] = useState(false);
+  // Placeholder exits for the visual prototype. These will eventually come
+  // from parsed room data instead of being hard-coded.
+  function activate(direction: CompassDirection) {
+    // Deliberately visual-only for now; command dispatch can be added later.
+    void direction;
+  }
+
+  return (
+    <section className="module compass-module" aria-label="Compass">
+      <div className="module-header compass-header">
+        <span>Compass</span>
+        <button
+          type="button"
+          className="module-collapse"
+          onClick={() => setCollapsed((value) => !value)}
+          aria-label={collapsed ? "Expand compass" : "Collapse compass"}
+        >
+          {collapsed ? "v" : "^"}
+        </button>
+      </div>
+      {collapsed ? null : (
+      <>
+      <div className="compass-body">
+        <div className="compass-rose" role="group" aria-label="Movement directions">
+          <svg className="compass-svg" viewBox="0 0 240 240" aria-hidden="true">
+            <circle cx="120" cy="120" r="105" className="compass-ring compass-ring-outer" />
+          </svg>
+          {compassDirections.filter((direction) => !["up", "down"].includes(direction.id)).map((direction) => (
+            <button
+              key={direction.id}
+              type="button"
+              className={`compass-direction compass-${direction.id} ${exits[direction.id] ? "has-exit" : ""}`}
+              onClick={() => { activate(direction.id); onMove(direction.id); }}
+              aria-label={`${direction.label}${exits[direction.id] ? ", exit available" : ", no exit detected"}`}
+            >
+              <span>{direction.short}</span>
+              {exits[direction.id] && <i aria-hidden="true" />}
+            </button>
+          ))}
+        </div>
+        <div className="vertical-directions">
+          {compassDirections.slice(-2).map((direction) => (
+            <button
+              key={direction.id}
+              type="button"
+              className={`vertical-direction ${exits[direction.id] ? "has-exit" : ""}`}
+              onClick={() => { activate(direction.id); onMove(direction.id); }}
+              aria-label={`${direction.label}${exits[direction.id] ? ", exit available" : ", no exit detected"}`}
+            >
+              <span className="vertical-arrow">{direction.id === "up" ? "↑" : "↓"}</span>
+              <span>{direction.label}</span>
+              {exits[direction.id] && <i aria-hidden="true" />}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="compass-legend"><span className="legend-exit" /> exit available</div>
+      </>
+      )}
+    </section>
+  );
+}
+
+function Sidebar({ side, exits, onMove }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void }) {
+  return (
+    <aside className={`sidebar sidebar-${side}`}>
+      <div className="sidebar-label">{side === "left" ? "NAVIGATION" : "PANELS"}</div>
+      {side === "left" ? <CompassModule exits={exits} onMove={onMove} /> : <div className="module-placeholder">Modules can live here</div>}
+    </aside>
+  );
+}
+
 function screenLogText(line: OutputLine): string {
   if (line.kind !== "game") return line.text;
   const normalized = line.text.replace(/<\/font>(\s*)<\/font>/gi, "</font>$1");
@@ -195,11 +329,47 @@ function ClientApp() {
   const [rawLoggingEnabled, setRawLoggingEnabled] = useState(() => localStorage.getItem("iridine.rawEnabled") === "true");
   const [inputMode, setInputMode] = useState<InputMode>("command");
   const [listenerReady, setListenerReady] = useState(false);
+  const [compassExits, setCompassExits] = useState<CompassExits>(() => emptyCompassExits());
+  const [rightSidebarWidth, setRightSidebarWidth] = useState(260);
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState(260);
+  const resizingRightSidebar = useRef(false);
+  const resizingLeftSidebar = useRef(false);
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const autoConnectStartedRef = useRef(false);
   const loggedLineCountRef = useRef(0);
   const lineTimestampsRef = useRef<Record<number, number>>({});
+
+  function resizeRightSidebar(event: PointerEvent<HTMLDivElement>) {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    resizingRightSidebar.current = true;
+  }
+
+  function moveRightSidebar(event: PointerEvent<HTMLDivElement>) {
+    if (!resizingRightSidebar.current) return;
+    const width = window.innerWidth - event.clientX;
+    setRightSidebarWidth(Math.max(180, Math.min(520, width)));
+  }
+
+  function stopResizingRightSidebar(event: PointerEvent<HTMLDivElement>) {
+    resizingRightSidebar.current = false;
+    event.currentTarget.releasePointerCapture(event.pointerId);
+  }
+
+  function resizeLeftSidebar(event: PointerEvent<HTMLDivElement>) {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    resizingLeftSidebar.current = true;
+  }
+
+  function moveLeftSidebar(event: PointerEvent<HTMLDivElement>) {
+    if (!resizingLeftSidebar.current) return;
+    setLeftSidebarWidth(Math.max(180, Math.min(520, event.clientX)));
+  }
+
+  function stopResizingLeftSidebar(event: PointerEvent<HTMLDivElement>) {
+    resizingLeftSidebar.current = false;
+    event.currentTarget.releasePointerCapture(event.pointerId);
+  }
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -211,11 +381,16 @@ function ClientApp() {
 
     listen<ServerOutput>("game-output", (event) => {
       const payload = event.payload;
+      const filtered = filterSkoot7Lines(payload.text);
 
-      if (payload.text) {
+      if (filtered.exits) {
+        setCompassExits(filtered.exits);
+      }
+
+      if (filtered.visibleText) {
         setLines((currentLines) => [
           ...currentLines,
-          { kind: "game", text: payload.text },
+          { kind: "game", text: filtered.visibleText },
         ]);
       }
 
@@ -350,10 +525,11 @@ function ClientApp() {
       setInputMode(result.input_mode);
 
       if (result.text) {
-        setLines((currentLines) => [
-          ...currentLines,
-          { kind: "game", text: result.text },
-        ]);
+        const filtered = filterSkoot7Lines(result.text);
+        if (filtered.exits) setCompassExits(filtered.exits);
+        if (filtered.visibleText) {
+          setLines((currentLines) => [...currentLines, { kind: "game", text: filtered.visibleText }]);
+        }
       }
 
       refreshConnectionStatus();
@@ -365,6 +541,29 @@ function ClientApp() {
         { kind: "error", text: `Command error: ${String(error)}` },
       ]);
 
+      refreshConnectionStatus();
+    }
+  }
+
+  async function sendMovement(direction: CompassDirection) {
+    const commandByDirection: Record<CompassDirection, string> = {
+      north: "n", northeast: "ne", east: "e", southeast: "se", south: "s",
+      southwest: "sw", west: "w", northwest: "nw", up: "u", down: "d",
+    };
+    const command = commandByDirection[direction];
+    try {
+      const result = await invoke<CommandResult>("send_command", { command });
+      setInputMode(result.input_mode);
+      if (result.text) {
+        const filtered = filterSkoot7Lines(result.text);
+        if (filtered.exits) setCompassExits(filtered.exits);
+        if (filtered.visibleText) {
+          setLines((currentLines) => [...currentLines, { kind: "game", text: filtered.visibleText }]);
+        }
+      }
+      refreshConnectionStatus();
+    } catch (error) {
+      setLines((currentLines) => [...currentLines, { kind: "error", text: `Movement error: ${String(error)}` }]);
       refreshConnectionStatus();
     }
   }
@@ -492,16 +691,41 @@ function ClientApp() {
 
       </header>
 
-      <section className="text-window">
-        {lines.map((line, index) => (
-          <div key={index} className={`line line-${line.kind}`}>
-            {displayTimestamps && <span className="line-timestamp">[{formatTimestamp(lineTimestampsRef.current[index] ?? (lineTimestampsRef.current[index] = Date.now()))}] </span>}
-            {line.kind === "game" ? renderGameText(line.text) : line.text}
-          </div>
-        ))}
-
-        <div ref={bottomRef} />
-      </section>
+      <div className="workspace" style={{ gridTemplateColumns: `${leftSidebarWidth}px minmax(0, 1fr) ${rightSidebarWidth}px` }}>
+        <div className="left-sidebar-shell">
+          <Sidebar side="left" exits={compassExits} onMove={sendMovement} />
+          <div
+            className="sidebar-resize-handle sidebar-resize-handle-right"
+            role="separator"
+            aria-label="Resize left sidebar"
+            onPointerDown={resizeLeftSidebar}
+            onPointerMove={moveLeftSidebar}
+            onPointerUp={stopResizingLeftSidebar}
+            onPointerCancel={stopResizingLeftSidebar}
+          />
+        </div>
+        <section className="text-window">
+          {lines.map((line, index) => (
+            <div key={index} className={`line line-${line.kind}`}>
+              {displayTimestamps && <span className="line-timestamp">[{formatTimestamp(lineTimestampsRef.current[index] ?? (lineTimestampsRef.current[index] = Date.now()))}] </span>}
+              {line.kind === "game" ? renderGameText(line.text) : line.text}
+            </div>
+          ))}
+          <div ref={bottomRef} />
+        </section>
+        <div className="right-sidebar-shell">
+          <div
+            className="sidebar-resize-handle"
+            role="separator"
+            aria-label="Resize right sidebar"
+            onPointerDown={resizeRightSidebar}
+            onPointerMove={moveRightSidebar}
+            onPointerUp={stopResizingRightSidebar}
+            onPointerCancel={stopResizingRightSidebar}
+          />
+          <Sidebar side="right" exits={compassExits} onMove={sendMovement} />
+        </div>
+      </div>
 
       <form
         className="command-bar"
