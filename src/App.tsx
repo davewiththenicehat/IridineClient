@@ -25,6 +25,7 @@ type CommandResult = {
   text: string;
   input_mode: InputMode;
   echo_command: boolean;
+  command_id: string | null;
 };
 
 type ServerOutput = {
@@ -36,6 +37,17 @@ type RawStreamEvent = {
   direction: "Receive" | "Send";
   text: string;
   timestamp_ms: number;
+  command_id: string | null;
+};
+
+type AuditEvent = {
+  id: string;
+  timestamp_ms: number;
+  event_type: string;
+  source: string;
+  reason: string;
+  command_id: string | null;
+  details: Record<string, unknown>;
 };
 
 type LoggingSettings = {
@@ -415,6 +427,9 @@ function ClientApp() {
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [rawStream, setRawStream] = useState<RawStreamEvent[]>([]);
   const [showRawStream, setShowRawStream] = useState(false);
+  const [showAuditHistory, setShowAuditHistory] = useState(false);
+  const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const [logSettings, setLogSettings] = useState<"screen" | "raw" | null>(null);
   const [rawTimestamps, setRawTimestamps] = useState(() => localStorage.getItem("iridine.rawTimestamps") === "true");
   const [displayTimestamps, setDisplayTimestamps] = useState(() => localStorage.getItem("iridine.displayTimestamps") === "true");
@@ -510,11 +525,26 @@ function ClientApp() {
     const unlistenRaw = listen<RawStreamEvent>("raw-stream", (event) => {
       setRawStream((current) => [...current, event.payload]);
     });
+    const unlistenAudit = listen<AuditEvent>("audit-event", (event) => {
+      setAuditEvents((current) => {
+        if (current.some((entry) => entry.id === event.payload.id)) return current;
+        return [...current, event.payload].slice(-2000);
+      });
+    });
+    const unlistenAuditError = listen<string>("audit-error", (event) => {
+      setAuditError(event.payload);
+      setLines((currentLines) => [
+        ...currentLines,
+        { kind: "error", text: `Audit history error: ${event.payload}` },
+      ]);
+    });
 
     return () => {
       active = false;
       unlisten?.();
       unlistenRaw.then((cleanup) => cleanup());
+      unlistenAudit.then((cleanup) => cleanup());
+      unlistenAuditError.then((cleanup) => cleanup());
       setListenerReady(false);
     };
   }, []);
@@ -620,6 +650,8 @@ function ClientApp() {
     try {
       const result = await invoke<CommandResult>("send_command", {
         command: trimmed,
+        source: "user",
+        reason: "Command bar submission",
       });
 
       setInputMode(result.input_mode);
@@ -654,7 +686,11 @@ function ClientApp() {
     };
     const command = commandByDirection[direction];
     try {
-      const result = await invoke<CommandResult>("send_command", { command });
+      const result = await invoke<CommandResult>("send_command", {
+        command,
+        source: "app",
+        reason: `Compass movement: ${direction}`,
+      });
       setInputMode(result.input_mode);
       if (result.text) {
         const filtered = filterServerText(result.text);
@@ -722,6 +758,21 @@ function ClientApp() {
     localStorage.setItem("iridine.screenLogTimestamps", String(enabled));
   }
 
+  async function openAuditHistory() {
+    setShowAuditHistory(true);
+    setAuditError(null);
+    try {
+      const events = await invoke<AuditEvent[]>("get_audit_history");
+      setAuditEvents((current) => {
+        const byId = new Map(events.map((event) => [event.id, event]));
+        for (const event of current) byId.set(event.id, event);
+        return [...byId.values()].slice(-2000);
+      });
+    } catch (error) {
+      setAuditError(String(error));
+    }
+  }
+
   function formatTimestamp(timestamp: number) {
     const date = new Date(timestamp);
     const base = date.toISOString().replace("T", " ").replace("Z", "");
@@ -780,6 +831,9 @@ function ClientApp() {
                 <div className="dropdown-menu">
                   <button type="button" className="dropdown-action" onClick={() => { openRawStreamWindow(); setOpenMenu(null); }}>
                     Raw stream window
+                  </button>
+                  <button type="button" className="dropdown-action" onClick={() => { void openAuditHistory(); setOpenMenu(null); }}>
+                    Audit / action history
                   </button>
                   <button type="button" className="dropdown-action" onClick={() => { setLogSettings("screen"); setOpenMenu(null); }}>
                     Screen Log
@@ -877,6 +931,35 @@ function ClientApp() {
               {rawTimestamps ? `[${formatTimestamp(entry.timestamp_ms)}] ` : ""}{entry.direction}: {entry.text}
             </span>
           ))}</pre>
+        </section>
+      )}
+
+      {showAuditHistory && (
+        <section className="raw-window audit-window" aria-label="Audit and action history">
+          <div className="raw-window-header">
+            <span>Audit / action history</span>
+            <div className="raw-window-actions">
+              <button type="button" onClick={() => void openAuditHistory()}>Refresh</button>
+              <button type="button" onClick={() => setShowAuditHistory(false)}>Close</button>
+            </div>
+          </div>
+          {auditError && <div className="audit-error">{auditError}</div>}
+          <div className="audit-content">
+            {auditEvents.length === 0 && <div className="audit-empty">No audit events recorded yet.</div>}
+            {auditEvents.map((event) => (
+              <article className="audit-event" key={event.id}>
+                <div className="audit-event-heading">
+                  <span className="audit-event-type">{event.event_type}</span>
+                  <span>{formatTimestamp(event.timestamp_ms)}</span>
+                </div>
+                <div className="audit-event-meta">
+                  {event.source} · {event.reason}
+                  {event.command_id && <> · {event.command_id}</>}
+                </div>
+                <pre>{JSON.stringify(event.details, null, 2)}</pre>
+              </article>
+            ))}
+          </div>
         </section>
       )}
 

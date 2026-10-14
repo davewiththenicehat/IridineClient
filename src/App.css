@@ -426,6 +426,61 @@ body {
   color: #d4d4d4;
 }
 
+.audit-window {
+  inset: 8% 8%;
+}
+
+.audit-content {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  padding: 10px 14px;
+}
+
+.audit-event {
+  border-bottom: 1px solid #30383b;
+  padding: 9px 0;
+  font-size: 12px;
+}
+
+.audit-event-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: #819794;
+  font-size: 10px;
+}
+
+.audit-event-type {
+  color: #d8b37d;
+  font-weight: 700;
+}
+
+.audit-event-meta {
+  margin-top: 4px;
+  color: #a9c2bb;
+  overflow-wrap: anywhere;
+}
+
+.audit-event pre {
+  margin: 6px 0 0;
+  color: #d4d4d4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.audit-empty,
+.audit-error {
+  padding: 12px 0;
+  color: #9aabaa;
+}
+
+.audit-error {
+  padding: 8px 12px;
+  color: #ff8f86;
+  border-bottom: 1px solid #533c3a;
+}
+
 .raw-receive,
 .raw-send {
   display: block;

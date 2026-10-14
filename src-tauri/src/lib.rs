@@ -2,16 +2,20 @@ use reqwest::cookie::{CookieStore, Jar};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     fs::{self, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::TcpStream,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     sync::OnceLock,
     thread,
     time::Duration,
     process::{Child, Command},
 };
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 const GAME_HOST: &str = "game.eternalcitygame.com";
 const GAME_PORT: u16 = 6730;
@@ -53,6 +57,7 @@ struct CommandResult {
     text: String,
     input_mode: String,
     echo_command: bool,
+    command_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -175,6 +180,18 @@ struct RawStreamEvent {
     direction: String,
     text: String,
     timestamp_ms: i64,
+    command_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct AuditEvent {
+    id: String,
+    timestamp_ms: i64,
+    event_type: String,
+    source: String,
+    reason: String,
+    command_id: Option<String>,
+    details: serde_json::Value,
 }
 
 fn log_directory() -> std::path::PathBuf {
@@ -191,6 +208,82 @@ static SCREEN_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 static RAW_HISTORY: OnceLock<Mutex<Vec<RawStreamEvent>>> = OnceLock::new();
 static LOGGING_SETTINGS: OnceLock<Mutex<LoggingSettings>> = OnceLock::new();
 static CHATGPT_BRIDGE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+static AUDIT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_COMMAND_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_event_id(timestamp_ms: i64) -> String {
+    format!(
+        "event_{}_{}",
+        timestamp_ms,
+        NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn next_command_id(timestamp_ms: i64) -> String {
+    format!(
+        "command_{}_{}",
+        timestamp_ms,
+        NEXT_COMMAND_ID.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn audit_file_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
+    Ok(directory.join("automation-history.jsonl"))
+}
+
+fn write_audit_event(app: &AppHandle, event: AuditEvent) -> Result<(), String> {
+    let _guard = AUDIT_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "Could not lock audit history.".to_string())?;
+    let path = audit_file_path(app)?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| "Audit history path has no parent folder.".to_string())?;
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("Could not create audit history folder: {}", error))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| format!("Could not open audit history: {}", error))?;
+    let mut serialized = serde_json::to_vec(&event)
+        .map_err(|error| format!("Could not serialize audit event: {}", error))?;
+    serialized.push(b'\n');
+    file.write_all(&serialized)
+        .map_err(|error| format!("Could not finish writing audit event: {}", error))?;
+    let _ = app.emit("audit-event", event);
+    Ok(())
+}
+
+fn audit_event(
+    app: &AppHandle,
+    event_type: &str,
+    source: &str,
+    reason: &str,
+    command_id: Option<String>,
+    details: serde_json::Value,
+) {
+    let timestamp_ms = Local::now().timestamp_millis();
+    let event = AuditEvent {
+        id: next_event_id(timestamp_ms),
+        timestamp_ms,
+        event_type: event_type.to_string(),
+        source: source.to_string(),
+        reason: reason.to_string(),
+        command_id,
+        details,
+    };
+    if let Err(error) = write_audit_event(app, event) {
+        eprintln!("Audit history write failed: {}", error);
+        let _ = app.emit("audit-error", error);
+    }
+}
 
 fn ensure_chatgpt_bridge() -> Result<(), String> {
     let client = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().map_err(|e| e.to_string())?;
@@ -292,7 +385,7 @@ fn logging_settings() -> &'static Mutex<LoggingSettings> {
     })
 }
 
-fn log_raw(app: &AppHandle, direction: &str, text: &str) {
+fn log_raw(app: &AppHandle, direction: &str, text: &str, command_id: Option<String>) {
     let settings = logging_settings().lock().map(|value| value.clone()).unwrap_or_else(|_| default_logging_settings());
     let timestamp = Local::now();
     let timestamp_ms = timestamp.timestamp_millis();
@@ -300,6 +393,7 @@ fn log_raw(app: &AppHandle, direction: &str, text: &str) {
         direction: direction.to_string(),
         text: text.to_string(),
         timestamp_ms,
+        command_id: command_id.clone(),
     };
     RAW_HISTORY.get_or_init(|| Mutex::new(Vec::new())).lock().map(|mut history| {
         history.push(event.clone());
@@ -307,6 +401,17 @@ fn log_raw(app: &AppHandle, direction: &str, text: &str) {
         if excess > 0 { history.drain(..excess); }
     }).ok();
     let _ = app.emit("raw-stream", event.clone());
+
+    if direction == "Receive" {
+        audit_event(
+            app,
+            "game.raw.received",
+            "game",
+            "Raw data received from TEC",
+            command_id,
+            serde_json::json!({ "text": text }),
+        );
+    }
 
     if !settings.raw_enabled { return; }
 
@@ -327,6 +432,66 @@ fn log_raw(app: &AppHandle, direction: &str, text: &str) {
 #[tauri::command]
 fn get_raw_history() -> Vec<RawStreamEvent> {
     RAW_HISTORY.get_or_init(|| Mutex::new(Vec::new())).lock().map(|history| history.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn get_audit_history(app: AppHandle) -> Result<Vec<AuditEvent>, String> {
+    let _guard = AUDIT_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "Could not lock audit history.".to_string())?;
+    let path = audit_file_path(&app)?;
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("Could not read audit history: {}", error)),
+    };
+    let mut events = VecDeque::with_capacity(2000);
+    for (index, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|error| {
+            format!("Could not read audit history line {}: {}", index + 1, error)
+        })?;
+        let event = serde_json::from_str(&line).map_err(|error| {
+            format!("Could not parse audit history line {}: {}", index + 1, error)
+        })?;
+        if events.len() == 2000 {
+            events.pop_front();
+        }
+        events.push_back(event);
+    }
+    Ok(events.into_iter().collect())
+}
+
+fn record_command_send(
+    app: &AppHandle,
+    stream: &mut TcpStream,
+    wire_text: &str,
+    command: &str,
+    source: &str,
+    reason: &str,
+) -> Result<String, String> {
+    let command_id = next_command_id(Local::now().timestamp_millis());
+    if let Err(error) = send_raw(stream, wire_text) {
+        audit_event(
+            app,
+            "command.failed",
+            source,
+            reason,
+            Some(command_id.clone()),
+            serde_json::json!({ "command": command, "error": error }),
+        );
+        return Err(error);
+    }
+    audit_event(
+        app,
+        "command.sent",
+        source,
+        reason,
+        Some(command_id.clone()),
+        serde_json::json!({ "command": command }),
+    );
+    log_raw(app, "Send", wire_text, Some(command_id.clone()));
+    Ok(command_id)
 }
 
 fn log_screen(text: &str) {
@@ -446,7 +611,7 @@ fn start_reader_thread(
                 Ok(bytes_read) => {
                     let text = String::from_utf8_lossy(&buffer[..bytes_read]).to_string();
 
-                    log_raw(&app, "Receive", &text);
+                    log_raw(&app, "Receive", &text, None);
 
                     emit_output(&app, text.clone(), None);
 
@@ -458,11 +623,14 @@ fn start_reader_thread(
 
                         if !authenticated {
                             let handshake = format!("{}\n", SKOTOS_HANDSHAKE);
-                            let _ = send_raw(
+                            let _ = record_command_send(
+                                &app,
                                 &mut reader_stream,
                                 &handshake,
+                                SKOTOS_HANDSHAKE,
+                                "app",
+                                "TEC login handshake",
                             );
-                            log_raw(&app, "Send", &handshake);
 
                             if let Ok(mut phase) = login_phase.lock() {
                                 *phase = LoginPhase::WaitingForSecret;
@@ -535,6 +703,14 @@ fn connect_to_game(
     }
 
     let address = format!("{}:{}", GAME_HOST, GAME_PORT);
+    audit_event(
+        &app,
+        "connection.attempted",
+        "app",
+        "Client auto-connect requested",
+        None,
+        serde_json::json!({ "host": GAME_HOST, "port": GAME_PORT }),
+    );
 
     match TcpStream::connect(&address) {
         Ok(stream) => {
@@ -566,6 +742,14 @@ fn connect_to_game(
             })
         }
         Err(error) => {
+            audit_event(
+                &app,
+                "connection.failed",
+                "app",
+                "Could not connect to TEC",
+                None,
+                serde_json::json!({ "host": GAME_HOST, "port": GAME_PORT, "error": error.to_string() }),
+            );
             let mut phase_guard = state
                 .login_phase
                 .lock()
@@ -612,6 +796,8 @@ fn get_connection_status(state: tauri::State<ClientState>) -> Result<ConnectionS
 fn send_command(
     app: AppHandle,
     command: String,
+    source: Option<String>,
+    reason: Option<String>,
     state: tauri::State<ClientState>,
 ) -> Result<CommandResult, String> {
     let mut stream_guard = state
@@ -619,14 +805,33 @@ fn send_command(
         .lock()
         .map_err(|_| "Could not lock connection state.".to_string())?;
 
-    let stream = stream_guard
-        .as_mut()
-        .ok_or_else(|| "Not connected to the game server.".to_string())?;
-
     let phase = *state
         .login_phase
         .lock()
         .map_err(|_| "Could not lock login phase.".to_string())?;
+    let source = source.as_deref().unwrap_or("user");
+    let reason = reason.as_deref().unwrap_or("Command submitted in client");
+    let stream = match stream_guard.as_mut() {
+        Some(stream) => stream,
+        None => {
+            let error = "Not connected to the game server.";
+            if phase != LoginPhase::WaitingForUsername
+                && phase != LoginPhase::WaitingForPassword
+            {
+                let timestamp_ms = Local::now().timestamp_millis();
+                let command_id = next_command_id(timestamp_ms);
+                audit_event(
+                    &app,
+                    "command.failed",
+                    source,
+                    reason,
+                    Some(command_id),
+                    serde_json::json!({ "command": command.trim(), "error": error }),
+                );
+            }
+            return Err(error.to_string());
+        }
+    };
 
     match phase {
         LoginPhase::WaitingForUsername => {
@@ -652,6 +857,7 @@ fn send_command(
                 text: "Please enter your password.".to_string(),
                 input_mode: "password".to_string(),
                 echo_command: true,
+                command_id: None,
             })
         }
         LoginPhase::WaitingForPassword => {
@@ -693,8 +899,26 @@ fn send_command(
             let login_hash = format!("{:x}", md5::compute(hash_input));
 
             let login_data = format!("USER {}\nSECRET NONE\nHASH {}\n", username, login_hash);
-            send_raw(stream, &login_data)?;
-            log_raw(&app, "Send", &login_data);
+            if let Err(error) = send_raw(stream, &login_data) {
+                audit_event(
+                    &app,
+                    "login.failed",
+                    "app",
+                    "Could not send authentication response",
+                    None,
+                    serde_json::json!({ "error": error }),
+                );
+                return Err(error);
+            }
+            audit_event(
+                &app,
+                "login.auth.sent",
+                "app",
+                "Authentication response sent",
+                None,
+                serde_json::json!({}),
+            );
+            log_raw(&app, "Send", &login_data, None);
 
             {
                 let mut phase_guard = state
@@ -708,17 +932,25 @@ fn send_command(
                 text: "Login hash sent.".to_string(),
                 input_mode: "command".to_string(),
                 echo_command: false,
+                command_id: None,
             })
         }
         _ => {
             let command_data = format!("{}\n", command);
-            send_raw(stream, &command_data)?;
-            log_raw(&app, "Send", &command_data);
+            let command_id = record_command_send(
+                &app,
+                stream,
+                &command_data,
+                command.trim(),
+                source,
+                reason,
+            )?;
 
             Ok(CommandResult {
                 text: String::new(),
                 input_mode: "command".to_string(),
                 echo_command: true,
+                command_id: Some(command_id),
             })
         }
     }
@@ -739,10 +971,11 @@ pub fn run() {
             send_command,
             save_logging_settings,
             get_logging_settings,
-            append_screen_log
-            ,get_raw_history,
-            ask_local_ai
-            ,ensure_local_ai,
+            append_screen_log,
+            get_raw_history,
+            get_audit_history,
+            ask_local_ai,
+            ensure_local_ai,
             chatgpt_status,
             chatgpt_disconnect,
             chatgpt_sign_in,
