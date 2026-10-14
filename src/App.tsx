@@ -63,6 +63,8 @@ const compassDirections: { id: CompassDirection; label: string; short: string }[
 ];
 
 type CompassExits = Record<CompassDirection, boolean>;
+type MapRoom = { x: number; y: number; size: number; color: string };
+type MapExit = { x: number; y: number; direction: string; open: boolean };
 
 const emptyCompassExits = (): CompassExits => ({
   north: false, northeast: false, east: false, southeast: false,
@@ -91,20 +93,21 @@ function parseSkoot7(text: string): CompassExits | null {
   return exits;
 }
 
-function filterSkoot7Lines(text: string): { visibleText: string; exits: CompassExits | null } {
+function filterServerText(text: string) {
   const visibleLines: string[] = [];
-  let exits: CompassExits | null = null;
-
+  let compassExits: CompassExits | null = null;
+  const rooms: MapRoom[] = [];
+  const exits: MapExit[] = [];
   for (const line of text.split(/\r?\n/)) {
-    const lineExits = parseSkoot7(line);
-    if (lineExits) {
-      exits = lineExits;
-    } else {
-      visibleLines.push(line);
-    }
+    const skoot7 = parseSkoot7(line);
+    if (skoot7) compassExits = skoot7;
+    else if (/^\s*SKOOT\s+6\b/i.test(line)) {
+      for (const match of line.matchAll(/(-?\d+),(-?\d+),(\d+),(#[\da-f]+),[\d.]+/gi)) rooms.push({ x: Number(match[1]), y: Number(match[2]), size: Number(match[3]), color: match[4] });
+    } else if (/^\s*SKOOT\s+10\b/i.test(line)) {
+      for (const match of line.matchAll(/(-?\d+),(-?\d+),([a-z]+),(\d+)/gi)) exits.push({ x: Number(match[1]), y: Number(match[2]), direction: match[3].toLowerCase(), open: match[4] === "1" });
+    } else visibleLines.push(line);
   }
-
-  return { visibleText: visibleLines.join("\n"), exits };
+  return { visibleText: visibleLines.join("\n"), compassExits, rooms, exits };
 }
 
 const gameColors: Record<string, string> = {
@@ -287,11 +290,46 @@ function CompassModule({ exits, onMove }: { exits: CompassExits; onMove: (direct
   );
 }
 
-function Sidebar({ side, exits, onMove }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void }) {
+function MiniMap({ rooms, exits }: { rooms: MapRoom[]; exits: MapExit[] }) {
+  return <section className="module minimap-module" aria-label="Mini map">
+    <div className="module-header"><span>Mini map</span></div>
+    <svg className="minimap-svg" viewBox="0 0 240 240" aria-label="Nearby rooms and exits">
+      <rect width="240" height="240" className="minimap-background" />
+      {rooms.map((room, index) => {
+        const current = room.color.toLowerCase() === "#ff0000";
+        const roomX = room.x + 122;
+        const roomY = room.y + 122;
+        const roomSize = Math.max(2, room.size - 4);
+        return <g key={index}>
+          <rect x={roomX} y={roomY} width={roomSize} height={roomSize} className="minimap-room" />
+          {current && <g className="minimap-helmet" transform={`translate(${roomX + roomSize / 2}, ${roomY + roomSize / 2}) scale(${Math.max(.5, Math.min(.8, roomSize / 12))})`}>
+            <circle cx="0" cy="-3" r="2" />
+            <path d="M-4 5C-4 1-3-1 0-1C3-1 4 1 4 5L2 4L0 5L-2 4Z" />
+          </g>}
+        </g>;
+      })}
+      {exits.map((exit, index) => {
+        const cx = exit.x + 120;
+        const cy = exit.y + 120;
+        const diagonal = exit.direction === "ne" || exit.direction === "nw";
+        const horizontal = exit.direction === "hor";
+        const dx = horizontal || diagonal ? 2 : 0;
+        const dy = !horizontal && diagonal ? ((exit.direction === "ne" || exit.direction === "sw") ? -2 : 2) : (!horizontal ? 2 : 0);
+        return <g key={index}>
+          <line x1={cx - dx} y1={cy - dy} x2={cx + dx} y2={cy + dy} className="minimap-exit-line" />
+          {!exit.open && <g className="minimap-lock" transform={`translate(${cx - 2}, ${cy - 3})`}><rect x="0" y="2" width="4" height="4" rx=".5" /><path d="M1 2V1a1 1 0 0 1 2 0v1" /></g>}
+        </g>;
+      })}
+      {rooms.length === 0 && <text x="120" y="124" textAnchor="middle" className="minimap-empty">Awaiting map data</text>}
+    </svg>
+  </section>;
+}
+
+function Sidebar({ side, exits, onMove, rooms, mapExits }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void; rooms: MapRoom[]; mapExits: MapExit[] }) {
   return (
     <aside className={`sidebar sidebar-${side}`}>
       <div className="sidebar-label">{side === "left" ? "NAVIGATION" : "PANELS"}</div>
-      {side === "left" ? <CompassModule exits={exits} onMove={onMove} /> : <div className="module-placeholder">Modules can live here</div>}
+      {side === "left" ? <><CompassModule exits={exits} onMove={onMove} /><MiniMap rooms={rooms} exits={mapExits} /></> : <div className="module-placeholder">Modules can live here</div>}
     </aside>
   );
 }
@@ -330,6 +368,8 @@ function ClientApp() {
   const [inputMode, setInputMode] = useState<InputMode>("command");
   const [listenerReady, setListenerReady] = useState(false);
   const [compassExits, setCompassExits] = useState<CompassExits>(() => emptyCompassExits());
+  const [mapRooms, setMapRooms] = useState<MapRoom[]>([]);
+  const [mapExits, setMapExits] = useState<MapExit[]>([]);
   const [rightSidebarWidth, setRightSidebarWidth] = useState(260);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(260);
   const resizingRightSidebar = useRef(false);
@@ -381,11 +421,13 @@ function ClientApp() {
 
     listen<ServerOutput>("game-output", (event) => {
       const payload = event.payload;
-      const filtered = filterSkoot7Lines(payload.text);
+      const filtered = filterServerText(payload.text);
 
-      if (filtered.exits) {
-        setCompassExits(filtered.exits);
+      if (filtered.compassExits) {
+        setCompassExits(filtered.compassExits);
       }
+      if (filtered.rooms.length) { setMapRooms(filtered.rooms); setMapExits([]); }
+      if (filtered.exits.length) setMapExits(filtered.exits);
 
       if (filtered.visibleText) {
         setLines((currentLines) => [
@@ -525,8 +567,10 @@ function ClientApp() {
       setInputMode(result.input_mode);
 
       if (result.text) {
-        const filtered = filterSkoot7Lines(result.text);
-        if (filtered.exits) setCompassExits(filtered.exits);
+        const filtered = filterServerText(result.text);
+        if (filtered.compassExits) setCompassExits(filtered.compassExits);
+        if (filtered.rooms.length) { setMapRooms(filtered.rooms); setMapExits([]); }
+        if (filtered.exits.length) setMapExits(filtered.exits);
         if (filtered.visibleText) {
           setLines((currentLines) => [...currentLines, { kind: "game", text: filtered.visibleText }]);
         }
@@ -555,8 +599,10 @@ function ClientApp() {
       const result = await invoke<CommandResult>("send_command", { command });
       setInputMode(result.input_mode);
       if (result.text) {
-        const filtered = filterSkoot7Lines(result.text);
-        if (filtered.exits) setCompassExits(filtered.exits);
+        const filtered = filterServerText(result.text);
+        if (filtered.compassExits) setCompassExits(filtered.compassExits);
+        if (filtered.rooms.length) { setMapRooms(filtered.rooms); setMapExits([]); }
+        if (filtered.exits.length) setMapExits(filtered.exits);
         if (filtered.visibleText) {
           setLines((currentLines) => [...currentLines, { kind: "game", text: filtered.visibleText }]);
         }
@@ -693,7 +739,7 @@ function ClientApp() {
 
       <div className="workspace" style={{ gridTemplateColumns: `${leftSidebarWidth}px minmax(0, 1fr) ${rightSidebarWidth}px` }}>
         <div className="left-sidebar-shell">
-          <Sidebar side="left" exits={compassExits} onMove={sendMovement} />
+          <Sidebar side="left" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} />
           <div
             className="sidebar-resize-handle sidebar-resize-handle-right"
             role="separator"
@@ -723,7 +769,7 @@ function ClientApp() {
             onPointerUp={stopResizingRightSidebar}
             onPointerCancel={stopResizingRightSidebar}
           />
-          <Sidebar side="right" exits={compassExits} onMove={sendMovement} />
+          <Sidebar side="right" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} />
         </div>
       </div>
 
