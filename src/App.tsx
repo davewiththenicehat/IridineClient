@@ -50,6 +50,59 @@ type AuditEvent = {
   details: Record<string, unknown>;
 };
 
+type CharacterState = {
+  name: string;
+  health_current: number | null;
+  health_max: number | null;
+  fatigue_percent: number | null;
+  satiation_status: string | null;
+  encumbrance_status: string | null;
+  lighting: string | null;
+  load_lbs: number | null;
+  attributes: Record<string, string>;
+  held_items: Record<string, string>;
+  wielded_items: Record<string, string>;
+  fatigue_condition: string | null;
+  satiation_condition: string | null;
+  hydration_condition: string | null;
+  encumbrance_condition: string | null;
+  wound_condition: string | null;
+  combat_condition: string | null;
+  stance: string | null;
+  busy: boolean | null;
+  position: string | null;
+  stunned: boolean | null;
+  combat: boolean | null;
+  target: string | null;
+  room: string | null;
+  skills: Record<string, string>;
+  skills_response: string[];
+  stats_response: string[];
+  condition_response: string[];
+  inhand_response: string[];
+  weight_response: string[];
+  state_confidence: Record<string, string>;
+  last_updated_ms: number | null;
+};
+
+type ParserEvent = {
+  id: string;
+  timestamp_ms: number;
+  event_type: string;
+  character: string | null;
+  confidence: string;
+  correction: boolean;
+  message: string;
+  data: Record<string, unknown>;
+};
+
+type ParserSnapshot = {
+  active_character: string | null;
+  characters: CharacterState[];
+  events: ParserEvent[];
+  pending_capture: string | null;
+};
+
 type LoggingSettings = {
   raw_enabled: boolean;
   screen_enabled: boolean;
@@ -832,6 +885,9 @@ function ClientApp() {
                   <button type="button" className="dropdown-action" onClick={() => { openRawStreamWindow(); setOpenMenu(null); }}>
                     Raw stream window
                   </button>
+                  <button type="button" className="dropdown-action" onClick={() => { openParserStateWindow(); setOpenMenu(null); }}>
+                    Parser / character state
+                  </button>
                   <button type="button" className="dropdown-action" onClick={() => { void openAuditHistory(); setOpenMenu(null); }}>
                     Audit / action history
                   </button>
@@ -1058,8 +1114,242 @@ function formatRawTimestamp(timestamp: number) {
   return new Date(timestamp).toISOString().replace("T", " ").replace("Z", "");
 }
 
+function openParserStateWindow() {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    window.open("?window=parser-state", "iridine-parser-state", "width=1050,height=750,resizable=yes");
+    return;
+  }
+
+  void WebviewWindow.getByLabel("parser-state").then((existing) => {
+    if (existing) {
+      void existing.show();
+      void existing.setFocus();
+      return;
+    }
+
+    const parserWindow = new WebviewWindow("parser-state", {
+      title: "Iridine Parser / Character State",
+      url: "/index.html?window=parser-state",
+      width: 1050,
+      height: 750,
+      minWidth: 640,
+      minHeight: 420,
+      resizable: true,
+    });
+    parserWindow.once("tauri://error", (event) => console.error("Parser state window error", event));
+  }).catch((error) => console.error("Could not open parser state window", error));
+}
+
+function mergeParserEvents(first: ParserEvent[], second: ParserEvent[]) {
+  const entries = new Map<string, ParserEvent>();
+  for (const event of [...first, ...second]) entries.set(event.id, event);
+  return [...entries.values()].sort((a, b) => a.timestamp_ms - b.timestamp_ms).slice(-500);
+}
+
+function ParserStateWindow() {
+  const [snapshot, setSnapshot] = useState<ParserSnapshot>({
+    active_character: null,
+    characters: [],
+    events: [],
+    pending_capture: null,
+  });
+  const [selectedCharacter, setSelectedCharacter] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [tab, setTab] = useState<"state" | "events" | "responses">("state");
+  const [responseType, setResponseType] = useState<"stats" | "condition" | "skills" | "inhand" | "weight">("stats");
+  const [autoScroll, setAutoScroll] = useState(true);
+  const eventsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    let refreshTimer: number | undefined;
+    const refreshSnapshot = async () => {
+      try {
+        const current = await invoke<ParserSnapshot>("get_parser_snapshot");
+        if (active) {
+          setSnapshot((previous) => ({
+            ...current,
+            events: mergeParserEvents(current.events, previous.events),
+          }));
+          setError(null);
+        }
+      } catch (reason) {
+        if (active) setError(`Could not refresh parser state: ${String(reason)}`);
+      } finally {
+        if (active) refreshTimer = window.setTimeout(refreshSnapshot, 1000);
+      }
+    };
+
+    const subscriptions = Promise.all([
+      listen<ParserSnapshot>("parser-snapshot", (event) => {
+        setSnapshot((current) => ({
+          ...event.payload,
+          events: mergeParserEvents(event.payload.events, current.events),
+        }));
+        setError(null);
+      }),
+      listen<ParserEvent>("parser-event", (event) => {
+        setSnapshot((current) => ({
+          ...current,
+          events: [...current.events.filter((entry) => entry.id !== event.payload.id), event.payload].slice(-500),
+        }));
+      }),
+      listen<string>("parser-error", (event) => setError(event.payload)),
+    ]);
+    void refreshSnapshot();
+    subscriptions.then((cleanups) => {
+      if (!active) cleanups.forEach((cleanup) => cleanup());
+    });
+    return () => {
+      active = false;
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      subscriptions.then((cleanups) => cleanups.forEach((cleanup) => cleanup()));
+    };
+  }, []);
+
+  const selected = snapshot.characters.find((character) => character.name === selectedCharacter)
+    ?? snapshot.characters.find((character) => character.name === snapshot.active_character)
+    ?? snapshot.characters[0];
+
+  useEffect(() => {
+    if (autoScroll) eventsRef.current?.scrollTo({ top: eventsRef.current.scrollHeight });
+  }, [snapshot.events, autoScroll]);
+
+  return (
+    <main className="raw-window-page parser-window">
+      <header className="raw-window-header parser-window-header">
+        <div>
+          <div>Parser / Character State</div>
+          <div className="parser-subtitle">
+            Active character: {snapshot.active_character ?? "Not identified"} · {snapshot.characters.length} tracked
+          </div>
+        </div>
+        <div className="raw-window-actions">
+          {snapshot.pending_capture && <span className="parser-capture-status">Capturing {snapshot.pending_capture}</span>}
+          <label className="raw-window-toggle"><input type="checkbox" checked={autoScroll} onChange={(event) => setAutoScroll(event.target.checked)} /> Follow events</label>
+        </div>
+      </header>
+      {error && <div className="parser-error">{error}</div>}
+      <nav className="parser-tabs">
+        <button className={tab === "state" ? "parser-tab-active" : ""} onClick={() => setTab("state")}>Current state</button>
+        <button className={tab === "events" ? "parser-tab-active" : ""} onClick={() => setTab("events")}>Recent events ({snapshot.events.length})</button>
+        <button className={tab === "responses" ? "parser-tab-active" : ""} onClick={() => setTab("responses")}>Command responses</button>
+      </nav>
+      {tab === "state" && (
+        <section className="parser-pane">
+          <div className="parser-character-select">
+            <label htmlFor="parser-character">Character</label>
+            <select id="parser-character" value={selected?.name ?? ""} onChange={(event) => setSelectedCharacter(event.target.value)}>
+              {snapshot.characters.length === 0 && <option value="">Waiting for stats output</option>}
+              {snapshot.characters.map((character) => <option key={character.name} value={character.name}>{character.name}</option>)}
+            </select>
+          </div>
+          {selected ? (
+            <>
+              <div className="parser-state-grid">
+                <ParserStateValue label="Health" value={selected.health_current === null ? null : `${selected.health_current}${selected.health_max === null ? "" : ` / ${selected.health_max}`}`} confidence={selected.state_confidence.health} />
+                <ParserStateValue label="Fatigue" value={selected.fatigue_percent === null ? selected.fatigue_condition : `${selected.fatigue_percent}%`} confidence={selected.fatigue_percent === null ? selected.state_confidence.fatigue_condition : selected.state_confidence.fatigue_percent} />
+                <ParserStateValue label="Load" value={selected.load_lbs === null ? null : `${selected.load_lbs} lbs.`} confidence={selected.state_confidence.load_lbs} />
+                <ParserStateValue label="Lighting" value={selected.lighting} confidence={selected.state_confidence.lighting} />
+                <ParserStateValue label="Stance" value={selected.stance} confidence={selected.state_confidence.stance} />
+                <ParserStateValue label="Busy" value={selected.busy === null ? null : selected.busy ? "Yes" : "No"} confidence={selected.state_confidence.busy} />
+                <ParserStateValue label="Position" value={selected.position} confidence={selected.state_confidence.position} />
+                <ParserStateValue label="Stunned" value={selected.stunned === null ? null : selected.stunned ? "Yes" : "No"} confidence={selected.state_confidence.stunned} />
+                <ParserStateValue label="Combat" value={selected.combat === null ? null : selected.combat ? "Fighting" : "Not fighting"} confidence={selected.state_confidence.combat} />
+                <ParserStateValue label="Combat condition" value={selected.combat_condition} confidence={selected.state_confidence.combat_condition} />
+                <ParserStateValue label="Target" value={selected.target} confidence={selected.state_confidence.target} />
+                <ParserStateValue label="Room" value={selected.room} />
+                <ParserStateValue label="Satiation" value={selected.satiation_status ?? selected.satiation_condition} confidence={selected.satiation_status !== null ? selected.state_confidence.satiation : selected.state_confidence.satiation_condition} />
+                <ParserStateValue label="Hydration" value={selected.hydration_condition} confidence={selected.state_confidence.hydration_condition} />
+                <ParserStateValue label="Encumbrance" value={selected.encumbrance_status ?? selected.encumbrance_condition} confidence={selected.encumbrance_status !== null ? selected.state_confidence.encumbrance : selected.state_confidence.encumbrance_condition} />
+                <ParserStateValue label="Wound condition" value={selected.wound_condition} confidence={selected.state_confidence.wound_condition} />
+                <ParserStateValue label="Left hand" value={selected.wielded_items.left ?? selected.held_items.left ?? null} status={selected.wielded_items.left ? "wielded" : undefined} />
+                <ParserStateValue label="Right hand" value={selected.wielded_items.right ?? selected.held_items.right ?? null} status={selected.wielded_items.right ? "wielded" : undefined} />
+                <ParserStateValue label="Last updated" value={selected.last_updated_ms === null ? null : formatRawTimestamp(selected.last_updated_ms)} />
+              </div>
+              <h3 className="parser-section-heading">Attributes</h3>
+              <div className="parser-state-grid parser-attributes-grid">
+                {Object.entries(selected.attributes).map(([attribute, value]) => (
+                  <ParserStateValue key={attribute} label={attribute} value={value} confidence={selected.state_confidence.attributes} />
+                ))}
+                {Object.keys(selected.attributes).length === 0 && (
+                  <p className="parser-empty">No attributes parsed yet. Run <code>stats</code> to load this character sheet.</p>
+                )}
+              </div>
+              <details className="parser-raw-state">
+                <summary>Full structured state</summary>
+                <pre>{JSON.stringify(selected, null, 2)}</pre>
+              </details>
+              <div className="parser-state-recent">
+                <strong>Latest parsed output</strong>
+                {snapshot.events.length === 0 ? (
+                  <p className="parser-empty">No parser events received yet. Try <code>stats</code> to identify this character and populate health/fatigue.</p>
+                ) : [...snapshot.events].reverse().slice(0, 5).map((event) => (
+                  <div className="parser-state-recent-event" key={event.id}>
+                    <span>{event.event_type}</span>
+                    <span>{event.message}</span>
+                  </div>
+                ))}
+              </div>
+            </>
+          ) : <p className="parser-empty">No character state has been confirmed yet. Use <code>stats</code> to identify the active character.</p>}
+        </section>
+      )}
+      {tab === "events" && (
+        <div className="parser-events" ref={eventsRef}>
+          {snapshot.events.length === 0 && <p className="parser-empty">No structured events parsed yet.</p>}
+          {[...snapshot.events].reverse().map((event) => (
+            <article className="parser-event" key={event.id}>
+              <div className="parser-event-heading">
+                <strong>{event.event_type}</strong>
+                <time>{formatRawTimestamp(event.timestamp_ms)}</time>
+              </div>
+              <div className="parser-event-meta">
+                {event.character ?? "Character unknown"} · {event.confidence}
+                {event.correction && <span className="parser-correction"> · game correction</span>}
+              </div>
+              <div className="parser-event-message">{event.message}</div>
+              <details><summary>Event data</summary><pre>{JSON.stringify(event.data, null, 2)}</pre></details>
+            </article>
+          ))}
+        </div>
+      )}
+      {tab === "responses" && (
+        <section className="parser-pane">
+          <div className="parser-response-tabs">
+            <button className={responseType === "stats" ? "parser-tab-active" : ""} onClick={() => setResponseType("stats")}>Stats</button>
+            <button className={responseType === "condition" ? "parser-tab-active" : ""} onClick={() => setResponseType("condition")}>Condition</button>
+            <button className={responseType === "skills" ? "parser-tab-active" : ""} onClick={() => setResponseType("skills")}>Skills</button>
+            <button className={responseType === "inhand" ? "parser-tab-active" : ""} onClick={() => setResponseType("inhand")}>In hand</button>
+            <button className={responseType === "weight" ? "parser-tab-active" : ""} onClick={() => setResponseType("weight")}>Weight</button>
+          </div>
+          <p className="parser-empty">Raw response lines are retained for the selected character. Parsed fields appear in Current state.</p>
+          {selected?.[`${responseType}_response` as "stats_response" | "condition_response" | "skills_response" | "inhand_response" | "weight_response"].length ? (
+            <pre className="parser-skills-response">{selected[`${responseType}_response` as "stats_response" | "condition_response" | "skills_response" | "inhand_response" | "weight_response"].join("\n")}</pre>
+          ) : <p className="parser-empty">No {responseType} response captured. Run <code>{responseType === "inhand" ? "ih" : responseType}</code> after selecting a character.</p>}
+        </section>
+      )}
+    </main>
+  );
+}
+
+function ParserStateValue({ label, value, confidence, status }: { label: string; value: string | null; confidence?: string; status?: string }) {
+  const detail = status ?? (confidence === "confirmed" ? undefined : confidence);
+  return (
+    <div className="parser-state-value">
+      <span>{label}</span>
+      <strong>{value ?? "Unknown"}</strong>
+      {value !== null && detail && <small className={`parser-confidence parser-confidence-${detail}`}>{detail}</small>}
+    </div>
+  );
+}
+
 function App() {
-  if (new URLSearchParams(window.location.search).get("window") === "raw-stream") {
+  const windowType = new URLSearchParams(window.location.search).get("window");
+  if (windowType === "parser-state") {
+    return <ParserStateWindow />;
+  }
+  if (windowType === "raw-stream") {
     return <RawStreamWindow />;
   }
   return <ClientApp />;
