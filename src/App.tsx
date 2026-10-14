@@ -325,11 +325,69 @@ function MiniMap({ rooms, exits }: { rooms: MapRoom[]; exits: MapExit[] }) {
   </section>;
 }
 
-function Sidebar({ side, exits, onMove, rooms, mapExits }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void; rooms: MapRoom[]; mapExits: MapExit[] }) {
+function AiModule({ lines, rawStream }: { lines: OutputLine[]; rawStream: RawStreamEvent[] }) {
+  const [question, setQuestion] = useState("");
+  const [answer, setAnswer] = useState("Ask about the current screen or recent traffic.");
+  const [busy, setBusy] = useState(false);
+  const [showAiInfo, setShowAiInfo] = useState(false);
+  const [provider, setProvider] = useState<"local" | "chatgpt">("local");
+
+  useEffect(() => {
+    invoke("ensure_local_ai").catch((error) => setAnswer(`Local AI unavailable: ${String(error)}`));
+  }, []);
+
+  async function ask() {
+    const prompt = question.trim();
+    if (!prompt || busy) return;
+    setBusy(true);
+    try {
+      const context = [
+        "RECENT SCREEN OUTPUT:",
+        lines.slice(-80).map((line) => `[${line.kind}] ${screenLogText(line)}`).join("\n"),
+        "\nRECENT RAW SERVER TRAFFIC:",
+        rawStream.slice(-120).map((entry) => `${entry.direction}: ${entry.text}`).join("\n"),
+      ].join("\n").slice(-24000);
+      const result = await invoke<string>("ask_local_ai", { request: { prompt, context } });
+      setAnswer(result);
+      setQuestion("");
+    } catch (error) {
+      setAnswer(String(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section className="module ai-module" aria-label="AI assistant">
+    <div className="module-header"><span>AI assistant</span><button type="button" className="module-status module-status-button" onClick={() => setShowAiInfo((value) => !value)}>LOCAL ▾</button></div>
+    {showAiInfo && <div className="ai-provider-detail">Ollama · qwen2.5:3b · runs on this computer</div>}
+    <div className="ai-answer">{answer}</div>
+    <form className="ai-form" onSubmit={(event) => { event.preventDefault(); void ask(); }}>
+      <input value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Ask about the game..." disabled={busy} />
+      <button type="submit" disabled={busy || !question.trim()}>{busy ? "..." : "Ask"}</button>
+    </form>
+  </section>;
+  /* Retained below temporarily for easy restoration; the active UI is local-only. */
+  return <section className="module ai-module" aria-label="AI assistant">
+    <div className="module-header"><span>AI assistant</span><button type="button" className="module-status module-status-button" onClick={() => setShowAiInfo((value) => !value)}>{provider === "local" ? "LOCAL" : "CHATGPT"} ▾</button></div>
+    {showAiInfo && <div className="ai-provider-info">
+      <button type="button" className={`ai-provider-option ${provider === "local" ? "ai-provider-active" : ""}`} onClick={() => { setProvider("local"); setShowAiInfo(false); }}>● Local — Ollama</button>
+      <button type="button" className="ai-provider-option" onClick={async () => { setBusy(true); setAnswer("Opening ChatGPT sign-in..."); try { await invoke("chatgpt_sign_in"); setProvider("chatgpt"); setShowAiInfo(false); setAnswer("Connected to ChatGPT."); } catch (error) { setAnswer(String(error)); } finally { setBusy(false); } }}>○ ChatGPT — Sign in</button>
+      {provider === "chatgpt" && <button type="button" className="ai-provider-option" onClick={async () => { setBusy(true); try { await invoke("chatgpt_disconnect"); setProvider("local"); setAnswer("ChatGPT disconnected."); setShowAiInfo(false); } catch (error) { setAnswer(String(error)); } finally { setBusy(false); } }}>○ Disconnect ChatGPT</button>}
+      <div className="ai-provider-detail">{provider === "local" ? "qwen2.5:3b · runs on this computer" : "ChatGPT plan provider"}</div>
+    </div>}
+    <div className="ai-answer">{answer}</div>
+    <form className="ai-form" onSubmit={(event) => { event.preventDefault(); void ask(); }}>
+      <input value={question} onChange={(event) => setQuestion(event.target.value)} placeholder="Ask about the game..." disabled={busy} />
+      <button type="submit" disabled={busy || !question.trim()}>{busy ? "..." : "Ask"}</button>
+    </form>
+  </section>;
+}
+
+function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void; rooms: MapRoom[]; mapExits: MapExit[]; lines: OutputLine[]; rawStream: RawStreamEvent[] }) {
   return (
     <aside className={`sidebar sidebar-${side}`}>
       <div className="sidebar-label">{side === "left" ? "NAVIGATION" : "PANELS"}</div>
-      {side === "left" ? <><CompassModule exits={exits} onMove={onMove} /><MiniMap rooms={rooms} exits={mapExits} /></> : <div className="module-placeholder">Modules can live here</div>}
+      {side === "left" ? <><CompassModule exits={exits} onMove={onMove} /><MiniMap rooms={rooms} exits={mapExits} /></> : <AiModule lines={lines} rawStream={rawStream} />}
     </aside>
   );
 }
@@ -739,7 +797,7 @@ function ClientApp() {
 
       <div className="workspace" style={{ gridTemplateColumns: `${leftSidebarWidth}px minmax(0, 1fr) ${rightSidebarWidth}px` }}>
         <div className="left-sidebar-shell">
-          <Sidebar side="left" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} />
+          <Sidebar side="left" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} />
           <div
             className="sidebar-resize-handle sidebar-resize-handle-right"
             role="separator"
@@ -769,7 +827,7 @@ function ClientApp() {
             onPointerUp={stopResizingRightSidebar}
             onPointerCancel={stopResizingRightSidebar}
           />
-          <Sidebar side="right" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} />
+          <Sidebar side="right" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} />
         </div>
       </div>
 

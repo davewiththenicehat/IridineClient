@@ -9,12 +9,14 @@ use std::{
     sync::OnceLock,
     thread,
     time::Duration,
+    process::{Child, Command},
 };
 use tauri::{AppHandle, Emitter};
 
 const GAME_HOST: &str = "game.eternalcitygame.com";
 const GAME_PORT: u16 = 6730;
 const SKOTOS_HANDSHAKE: &str = "SKOTOS Zealous 0.7.12.2";
+const CHATGPT_BRIDGE_PORT: u16 = 34685;
 
 struct ClientState {
     stream: Arc<Mutex<Option<TcpStream>>>,
@@ -51,6 +53,102 @@ struct CommandResult {
     text: String,
     input_mode: String,
     echo_command: bool,
+}
+
+#[derive(Deserialize)]
+struct AiRequest {
+    prompt: String,
+    context: String,
+}
+
+#[derive(Deserialize)]
+struct OllamaMessage {
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct OllamaResponse {
+    message: OllamaMessage,
+}
+
+fn ollama_is_running() -> bool {
+    reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_millis(800))
+        .build()
+        .ok()
+        .and_then(|client| client
+        .get("http://127.0.0.1:11434/api/tags")
+        .send()
+        .ok())
+        .map(|response| response.status().is_success())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn ensure_local_ai() -> Result<(), String> {
+    if ollama_is_running() { return Ok(()); }
+
+    let local_path = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .map(|path| path.join("Programs").join("Ollama").join("ollama.exe"));
+    let executable = local_path
+        .filter(|path| path.exists())
+        .unwrap_or_else(|| std::path::PathBuf::from("ollama"));
+    let mut command = Command::new(executable);
+    command.arg("serve");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    command.spawn().map_err(|error| format!("Ollama is not installed or could not be started: {}", error))?;
+
+    for _ in 0..80 {
+        thread::sleep(Duration::from_millis(250));
+        if ollama_is_running() { return Ok(()); }
+    }
+
+    Err("Ollama was started but did not become available yet.".to_string())
+}
+
+#[tauri::command]
+fn ask_local_ai_blocking(request: AiRequest) -> Result<String, String> {
+    ensure_local_ai()?;
+    let system = "You are the read-only Iridine Client Assistant. Analyze the supplied game screen, server traffic, and logs. Be concise and practical. You may explain events, summarize rooms, identify patterns, and calculate statistics from supplied data. You must not control the character, send game commands, execute scripts, or invent data that is not present in the supplied context.";
+    let prompt = format!("{}\n\nUSER QUESTION:\n{}\n\nCLIENT CONTEXT:\n{}", system, request.prompt, request.context);
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(180))
+        .build()
+        .map_err(|error| format!("Could not create local AI client: {}", error))?;
+    let request_body = serde_json::json!({ "model": "qwen2.5:3b", "stream": false, "messages": [{ "role": "user", "content": prompt }] });
+    let send_request = || client
+        .post("http://127.0.0.1:11434/api/chat")
+        .json(&request_body)
+        .send();
+    let response = match send_request() {
+        Ok(response) => response,
+        Err(first_error) => {
+            ensure_local_ai()?;
+            send_request().map_err(|second_error| format!("Could not connect to Ollama after retry: {:?} (first attempt: {:?})", second_error, first_error))?
+        }
+    };
+
+    if !response.status().is_success() {
+        return Err(format!("Ollama returned HTTP {}", response.status()));
+    }
+
+    response.json::<OllamaResponse>()
+        .map(|value| value.message.content)
+        .map_err(|error| format!("Could not read Ollama response: {}", error))
+}
+
+#[tauri::command]
+async fn ask_local_ai(request: AiRequest) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || ask_local_ai_blocking(request))
+        .await
+        .map_err(|error| format!("AI task failed: {}", error))?
 }
 
 fn input_mode_for_phase(phase: LoginPhase) -> String {
@@ -92,6 +190,83 @@ static RAW_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 static SCREEN_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 static RAW_HISTORY: OnceLock<Mutex<Vec<RawStreamEvent>>> = OnceLock::new();
 static LOGGING_SETTINGS: OnceLock<Mutex<LoggingSettings>> = OnceLock::new();
+static CHATGPT_BRIDGE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
+
+fn ensure_chatgpt_bridge() -> Result<(), String> {
+    let client = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().map_err(|e| e.to_string())?;
+    if client.get(format!("http://127.0.0.1:{}/status", CHATGPT_BRIDGE_PORT)).send().map(|response| response.status().is_success()).unwrap_or(false) {
+        return Ok(());
+    }
+    let bridge = CHATGPT_BRIDGE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = bridge.lock() {
+        let alive = guard
+            .as_mut()
+            .and_then(|child| child.try_wait().ok())
+            .map(|status| status.is_none())
+            .unwrap_or(false);
+        if !alive {
+            let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("tools")
+                .join("chatgpt-bridge")
+                .join("index.mjs");
+            let node_executable = std::env::var_os("ProgramFiles")
+                .map(std::path::PathBuf::from)
+                .map(|path| path.join("nodejs").join("node.exe"))
+                .filter(|path| path.exists())
+                .or_else(|| std::env::var_os("LOCALAPPDATA")
+                    .map(std::path::PathBuf::from)
+                    .map(|path| path.join("Programs").join("nodejs").join("node.exe"))
+                    .filter(|path| path.exists()))
+                .unwrap_or_else(|| std::path::PathBuf::from("node"));
+            let mut command = Command::new(node_executable);
+            command.arg(script).env("IRIDINE_CHATGPT_BRIDGE_PORT", CHATGPT_BRIDGE_PORT.to_string());
+            *guard = Some(command.spawn().map_err(|error| format!("Could not start ChatGPT bridge: {}", error))?);
+        }
+    }
+    for _ in 0..20 {
+        if client.get(format!("http://127.0.0.1:{}/status", CHATGPT_BRIDGE_PORT)).send().is_ok() { return Ok(()); }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("ChatGPT bridge did not become available.".to_string())
+}
+
+fn chatgpt_bridge_request(path: &str, method: &str, payload: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+    ensure_chatgpt_bridge()?;
+    let client = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
+    let request = client.request(method.parse().map_err(|e| format!("HTTP method error: {}", e))?, format!("http://127.0.0.1:{}{}", CHATGPT_BRIDGE_PORT, path));
+    let response = if let Some(value) = payload { request.json(&value).send() } else { request.send() }.map_err(|e| format!("ChatGPT bridge request failed: {}", e))?;
+    let status = response.status();
+    let value = response.json::<serde_json::Value>().map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        let message = value.get("error").and_then(|v| v.as_str()).unwrap_or("ChatGPT request failed");
+        return Err(format!("{} [bridge_status={}]", message, status));
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+fn chatgpt_status() -> Result<serde_json::Value, String> { chatgpt_bridge_request("/status", "GET", None) }
+
+#[tauri::command]
+fn chatgpt_disconnect() -> Result<serde_json::Value, String> { chatgpt_bridge_request("/disconnect", "POST", None) }
+
+#[tauri::command]
+async fn chatgpt_sign_in() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        chatgpt_bridge_request("/reset-pending", "POST", None)?;
+        chatgpt_bridge_request("/signin", "POST", None)
+    })
+        .await
+        .map_err(|error| format!("ChatGPT sign-in task failed: {}", error))?
+}
+
+#[tauri::command]
+fn ask_chatgpt(prompt: String, context: String) -> Result<String, String> {
+    let value = chatgpt_bridge_request("/ask", "POST", Some(serde_json::json!({ "prompt": format!("{}\n\nCLIENT CONTEXT:\n{}", prompt, context), "instructions": "You are the read-only Iridine Client Assistant. Be concise. Analyze supplied game output and logs. Never control the character, send commands, or execute scripts." })))?;
+    value.get("text").and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| "ChatGPT returned no answer.".to_string())
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct LoggingSettings {
@@ -565,7 +740,13 @@ pub fn run() {
             save_logging_settings,
             get_logging_settings,
             append_screen_log
-            ,get_raw_history
+            ,get_raw_history,
+            ask_local_ai
+            ,ensure_local_ai,
+            chatgpt_status,
+            chatgpt_disconnect,
+            chatgpt_sign_in,
+            ask_chatgpt
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

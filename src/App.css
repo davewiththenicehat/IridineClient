@@ -103,6 +103,20 @@ body {
 
 .module-status { color: #819794; font-size: 9px; }
 .module-placeholder { color: #667778; font-size: 12px; padding: 20px 8px; text-align: center; }
+.ai-module { display: flex; flex-direction: column; min-height: 220px; }
+.ai-answer { flex: 1; min-height: 120px; overflow: auto; padding: 10px; color: #c4d4cf; font: 12px/1.45 Consolas, monospace; white-space: pre-wrap; }
+.module-status-button { border: 0; background: transparent; cursor: pointer; font: inherit; }
+.module-status-button:hover { color: #d8b37d; }
+.ai-provider-info { display: flex; flex-direction: column; gap: 3px; border-bottom: 1px solid #344144; padding: 7px; color: #8fa6a2; font-size: 10px; line-height: 1.5; }
+.ai-provider-option { border: 0; background: transparent; color: #a9c2bb; cursor: pointer; font: inherit; padding: 4px 5px; text-align: left; }
+.ai-provider-option:hover:not(:disabled) { background: #2a4443; color: #fff; }
+.ai-provider-option:disabled { color: #647774; cursor: default; }
+.ai-provider-active { color: #d8b37d; }
+.ai-provider-detail { padding: 2px 5px 0; color: #718583; font-size: 9px; }
+.ai-form { display: flex; gap: 6px; border-top: 1px solid #344144; padding: 8px; }
+.ai-form input { min-width: 0; flex: 1; border: 1px solid #405052; background: #111719; color: #e8eeeb; padding: 6px; font: 11px Consolas, monospace; }
+.ai-form button { border: 1px solid #597b78; background: #294340; color: #d9e9e3; padding: 5px 8px; cursor: pointer; font: 11px Consolas, monospace; }
+.ai-form button:disabled { opacity: .45; cursor: default; }
 
 .compass-body { min-width: 0; min-height: 0; flex: 1; display: grid; grid-template-rows: minmax(0, 1fr) auto; padding: 8px 10px 5px; overflow: hidden; }
 .compass-rose { position: relative; width: auto; height: 100%; max-width: 100%; aspect-ratio: 1; margin: 0 auto; }
