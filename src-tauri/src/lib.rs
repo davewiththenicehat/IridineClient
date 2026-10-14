@@ -78,6 +78,7 @@ struct CharacterState {
     name: String,
     health_current: Option<u32>,
     health_max: Option<u32>,
+    health_percent: Option<u8>,
     fatigue_percent: Option<u8>,
     satiation_status: Option<String>,
     encumbrance_status: Option<String>,
@@ -960,8 +961,8 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
             if let Some(character) = parser.characters.get_mut(&name) {
                 match metric {
                     "health" => {
-                        character.health_current = value.parse().ok();
-                        character.state_confidence.insert("health".to_string(), "confirmed".to_string());
+                        character.health_percent = value.parse().ok();
+                        character.state_confidence.insert("health_percent".to_string(), "confirmed".to_string());
                     }
                     "fatigue" => {
                         character.fatigue_percent = value.parse().ok();
@@ -2475,7 +2476,8 @@ mod tests {
         );
 
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
-        assert_eq!(character.health_current, Some(92));
+        assert_eq!(character.health_current, None);
+        assert_eq!(character.health_percent, Some(92));
         assert_eq!(character.fatigue_percent, Some(100));
         assert_eq!(character.satiation_status.as_deref(), Some("76"));
         assert_eq!(character.encumbrance_status.as_deref(), Some("42"));
@@ -2487,7 +2489,7 @@ mod tests {
                 .count(),
             2
         );
-        assert_eq!(character.state_confidence["health"], "confirmed");
+        assert_eq!(character.state_confidence["health_percent"], "confirmed");
         assert_eq!(character.state_confidence["fatigue_percent"], "confirmed");
     }
 
@@ -2656,7 +2658,7 @@ mod tests {
 
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
         assert_eq!(character.lighting.as_deref(), Some("47"));
-        assert_eq!(character.health_current, Some(92));
+        assert_eq!(character.health_percent, Some(92));
         assert_eq!(character.room, None);
         assert_eq!(character.state_confidence.get("lighting").map(String::as_str), Some("confirmed"));
         assert_eq!(

@@ -54,6 +54,7 @@ type CharacterState = {
   name: string;
   health_current: number | null;
   health_max: number | null;
+  health_percent: number | null;
   fatigue_percent: number | null;
   satiation_status: string | null;
   encumbrance_status: string | null;
@@ -464,6 +465,56 @@ function screenLogText(line: OutputLine): string {
   return document.body.textContent ?? line.text;
 }
 
+function StatusStrip({ character }: { character?: CharacterState }) {
+  const hpRatio = character?.health_current !== null && character?.health_current !== undefined
+    && character.health_max !== null && character.health_max !== undefined && character.health_max > 0
+    ? Math.round((character.health_current / character.health_max) * 100)
+    : null;
+  const health = character?.health_percent ?? hpRatio;
+  const statuses = [
+    { id: "health", label: "Health", value: health, max: 100, icon: "♥" },
+    { id: "fatigue", label: "Fatigue", value: character?.fatigue_percent ?? null, max: 100, icon: "ϟ" },
+    { id: "satiation", label: "Satiation", value: parseStatusValue(character?.satiation_status), max: 100, icon: "●" },
+    { id: "encumbrance", label: "Encumbrance", value: parseStatusValue(character?.encumbrance_status), max: 100, icon: "◆" },
+    { id: "lighting", label: "Lighting", value: parseStatusValue(character?.lighting), max: 150, icon: "☼" },
+  ] as const;
+
+  return (
+    <section className="character-status-strip" aria-label={`${character?.name ?? "Character"} status`}>
+      {statuses.map(({ id, label, value, max, icon }) => {
+        const displayValue = value === null ? "—" : `${value}${id === "lighting" ? `/${max}` : "%"}`;
+        const fill = value === null ? 0 : Math.max(0, Math.min(100, (value / max) * 100));
+        return (
+          <div className={`character-status-card status-${id}`} key={id}>
+            <div className="character-status-heading">
+              <span className="character-status-icon" aria-hidden="true">{icon}</span>
+              <span>{label}</span>
+            </div>
+            <strong>{displayValue}</strong>
+            <div
+              className="character-status-meter"
+              role="progressbar"
+              aria-label={label}
+              aria-valuemin={0}
+              aria-valuemax={max}
+              aria-valuenow={value ?? undefined}
+              aria-valuetext={value === null ? "Unknown" : `${value} of ${max}`}
+            >
+              <span style={{ width: `${fill}%` }} />
+            </div>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
+function parseStatusValue(value?: string | null): number | null {
+  if (value == null) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function ClientApp() {
   const defaultRawFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Raw";
   const defaultScreenFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Screen";
@@ -477,6 +528,7 @@ function ClientApp() {
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [connectionStatus, setConnectionStatus] =
     useState<ConnectionStatus | null>(null);
+  const [parserSnapshot, setParserSnapshot] = useState<ParserSnapshot | null>(null);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [rawStream, setRawStream] = useState<RawStreamEvent[]>([]);
   const [showRawStream, setShowRawStream] = useState(false);
@@ -505,6 +557,10 @@ function ClientApp() {
   const autoConnectStartedRef = useRef(false);
   const loggedLineCountRef = useRef(0);
   const lineTimestampsRef = useRef<Record<number, number>>({});
+
+  const activeCharacter = parserSnapshot?.characters.find(
+    (character) => character.name === parserSnapshot.active_character,
+  ) ?? parserSnapshot?.characters[0];
 
   function resizeRightSidebar(event: PointerEvent<HTMLDivElement>) {
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -599,6 +655,39 @@ function ClientApp() {
       unlistenAudit.then((cleanup) => cleanup());
       unlistenAuditError.then((cleanup) => cleanup());
       setListenerReady(false);
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let refreshTimer: number | undefined;
+    let unlistenSnapshot: (() => void) | undefined;
+    let hasReportedError = false;
+    const refreshSnapshot = async () => {
+      try {
+        const snapshot = await invoke<ParserSnapshot>("get_parser_snapshot");
+        if (active) {
+          setParserSnapshot(snapshot);
+          hasReportedError = false;
+        }
+      } catch (error) {
+        if (!hasReportedError) console.error("Could not refresh character status:", error);
+        hasReportedError = true;
+      } finally {
+        if (active) refreshTimer = window.setTimeout(refreshSnapshot, 1000);
+      }
+    };
+    void listen<ParserSnapshot>("parser-snapshot", (event) => {
+      setParserSnapshot(event.payload);
+    }).then((cleanup) => {
+      if (active) unlistenSnapshot = cleanup;
+      else cleanup();
+    }).catch((error) => console.error("Could not subscribe to character status updates:", error));
+    void refreshSnapshot();
+    return () => {
+      active = false;
+      if (refreshTimer !== undefined) window.clearTimeout(refreshTimer);
+      unlistenSnapshot?.();
     };
   }, []);
 
@@ -904,6 +993,8 @@ function ClientApp() {
         </div>
 
       </header>
+
+      <StatusStrip character={activeCharacter} />
 
       <div className="workspace" style={{ gridTemplateColumns: `${leftSidebarWidth}px minmax(0, 1fr) ${rightSidebarWidth}px` }}>
         <div className="left-sidebar-shell">
@@ -1247,7 +1338,7 @@ function ParserStateWindow() {
           {selected ? (
             <>
               <div className="parser-state-grid">
-                <ParserStateValue label="Health" value={selected.health_current === null ? null : `${selected.health_current}${selected.health_max === null ? "" : ` / ${selected.health_max}`}`} confidence={selected.state_confidence.health} />
+                <ParserStateValue label="Health" value={selected.health_percent !== null ? `${selected.health_percent}%` : selected.health_current === null ? null : `${selected.health_current}${selected.health_max === null ? "" : ` / ${selected.health_max}`}`} confidence={selected.health_percent !== null ? selected.state_confidence.health_percent : selected.state_confidence.health} />
                 <ParserStateValue label="Fatigue" value={selected.fatigue_percent === null ? selected.fatigue_condition : `${selected.fatigue_percent}%`} confidence={selected.fatigue_percent === null ? selected.state_confidence.fatigue_condition : selected.state_confidence.fatigue_percent} />
                 <ParserStateValue label="Load" value={selected.load_lbs === null ? null : `${selected.load_lbs} lbs.`} confidence={selected.state_confidence.load_lbs} />
                 <ParserStateValue label="Lighting" value={selected.lighting} confidence={selected.state_confidence.lighting} />

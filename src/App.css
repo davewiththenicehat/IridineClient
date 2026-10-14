@@ -251,6 +251,91 @@ body {
   height: 42px;
 }
 
+.character-status-strip {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  padding: 5px 8px;
+  border-bottom: 1px solid #30383b;
+  background: #141819;
+}
+
+.character-status-card {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 3px 8px;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid #394345;
+  border-radius: 5px;
+  background: #1b2224;
+}
+
+.character-status-heading {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: #c3d0cf;
+  font-size: 10px;
+}
+
+.character-status-heading > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.character-status-icon {
+  width: 16px;
+  flex: 0 0 16px;
+  text-align: center;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.character-status-card strong {
+  color: #e7edeb;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.character-status-meter {
+  grid-column: 1 / -1;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #30393b;
+}
+
+.character-status-meter > span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  transition: width 180ms ease-out;
+}
+
+.status-health .character-status-icon { color: #e4a5a5; }
+.status-health .character-status-meter > span { background: #d98f92; }
+.status-fatigue .character-status-icon { color: #e6d18d; }
+.status-fatigue .character-status-meter > span { background: #d8c276; }
+.status-satiation .character-status-icon { color: #a9d2ad; }
+.status-satiation .character-status-meter > span { background: #8fc69a; }
+.status-encumbrance .character-status-icon { color: #a9c9e0; }
+.status-encumbrance .character-status-meter > span { background: #86b3d1; }
+.status-lighting .character-status-icon { color: #eee3a4; }
+.status-lighting .character-status-meter > span { background: #ddd18a; }
+
+@media (max-width: 720px) {
+  .character-status-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (max-width: 430px) {
+  .character-status-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 .menu-item {
   position: relative;
   display: flex;

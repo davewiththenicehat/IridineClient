@@ -33,6 +33,11 @@ stance, busy, prone/standing, combat and stun changes; combat hit/miss and
 damage lines; and the Cunning Opportunist message. Parser events are also
 written to the audit history with their source text and confidence.
 
+The main client displays a compact status strip for health, fatigue, satiation,
+encumbrance, and lighting. Its meters use ranges of 0–100 except lighting,
+which currently assumes a maximum of 150. Health from `SKOOT 8` is stored separately from absolute
+health points reported by `stats`.
+
 State is tracked separately for each character identified by a `stats`
 character sheet. Until then, self-referential output is assigned to a
 provisional “Current character (unidentified)” entry and adopted when a
