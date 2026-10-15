@@ -1,17 +1,19 @@
 # IridineClient
 Web client for the game, The Eternal City
 
-## Automation history (Phase 1)
+## Error history
 
-The client keeps an always-on, append-only JSON Lines audit history in the
-Tauri application data folder as `automation-history.jsonl`. It records raw
-server traffic received from TEC and commands sent by the user or client, with
-timestamps, event types, reasons, and command IDs. Use **Tools → Audit / action
-history** to inspect recent events. The viewer loads the latest 2,000 entries;
-history remains stored on disk across restarts.
+The client appends detected failures and errors to `audit-history.jsonl`
+in the Tauri application data folder. This includes connection, command,
+login, parser, and action-history failures. Normal commands, character state
+changes, combat results, and raw server traffic are not written to this file.
+Use **Tools → Errors / action history → Errors** to inspect the latest 2,000
+error entries; the file persists across restarts. Older entries from before
+this error-only behavior may remain in the legacy `automation-history.jsonl`
+file, but the viewer omits non-error entries and includes its errors.
 
 This history is separate from the optional Raw Log and Screen Log settings.
-Password input and the generated login hash are not included in audit events.
+Password input and the generated login hash are not included.
 
 ## Parser and character state (Phase 3)
 
@@ -21,8 +23,12 @@ TCP data incrementally, so a line split across network reads is held until
 complete, including CR-only as well as LF/CRLF line endings. It currently
 recognizes character identity and the `stats` health,
 fatigue, position, load (from `stats` and `iw`), held/wielded hand contents
-(from `ih`/`inhand` and on-screen `wield`/`put` messages), and all 13 character attributes from the paired-column
-stats sheet; `SKOOT 8` health, fatigue, satiation, and encumbrance feed their
+(from `ih`/`inhand`, on-screen wield/release/put messages, and assigning
+acquired items to the primary hand or free off hand), handedness and
+all 13 character attributes from the stats sheet; a weapon wielded in both
+hands appears in each hand slot. Off-hand release preserves a two-handed
+weapon in the main hand, while putting or explicitly unwielding it clears both
+slots. `SKOOT 8` health, fatigue, satiation, and encumbrance feed their
 existing state fields; and the numeric `SKOOT 9` lighting value is shown
 verbatim as Lighting. Unrecognized SKOOT versions, including minimap room and
 exit payloads, are ignored by character-state parsing. SKOOT records are
@@ -30,13 +36,39 @@ processed only after a complete line ending, even when multiple records arrive
 in one TCP read;
 condition-based wound, fatigue, satiation, hydration, and encumbrance information;
 stance, busy, prone/standing, combat and stun changes; combat hit/miss and
-damage lines; and the Cunning Opportunist message. Parser events are also
-written to the audit history with their source text and confidence.
+the Cunning Opportunist message. Wound condition is updated from the
+character's `cond` response; room-wide damage text is not used to infer
+character wounds. Structured parser events are available in the parser view
+but are not written to the error history.
 
 The main client displays a compact status strip for health, fatigue, satiation,
 encumbrance, and lighting. Its meters use ranges of 0–100 except lighting,
 which currently assumes a maximum of 150. Health from `SKOOT 8` is stored separately from absolute
 health points reported by `stats`.
+
+## Action history and outcomes (Phase 4)
+
+The **Tools → Audit / action history → Actions** view stores combat and
+non-combat skill actions separately in the app's local data folder:
+combat in `combat.jsonl`, non-combat in `noncombat.jsonl`. Action records
+include the character, sent command and ID, classified action type, target,
+parsed success/roll and combat flags, state before and after (including wielded
+items), related parser events, and busy timing through `You are no longer
+busy.` Combat outcomes retain the cleaned complete attack line and any parsed
+damage descriptions with locations, or an absorption message when no wound
+description is present. Room-wide damage messages are not copied into action
+history. Wound condition is tracked separately from the character's `cond`
+response. Existing `action-history.jsonl` records are still loaded for backward
+compatibility and are used for actions that remain unclassified.
+For combat, the parser learns the offensive text color from a colored success
+result that begins with `You`, saves it in `offensive-color.txt`, and uses it to
+distinguish the character's attacks from differently colored defensive
+responses. Non-combat skill actions are detected from untagged `[Success:`
+results. Dual Axes command
+aliases and distinctive output phrases are classified using the
+[Dual Axes wiki](https://tec-wiki.com/dual-axes/); other actions remain
+unclassified rather than guessed.
+Room data is not collected yet; when added, its history will use `rooms.jsonl`.
 
 State is tracked separately for each character identified by a `stats`
 character sheet. Until then, self-referential output is assigned to a
@@ -49,8 +81,8 @@ captured as raw lines so their full contents can be inspected even before
 every field is modeled. The available sample log did not contain the actual
 skills listing format. Unknown values stay unknown; qualitative condition
 messages are not converted into numeric values. Parser state and recent
-events are currently in memory for the running client, while raw received
-text and structured events remain available in the Phase 1 audit history.
+events are currently in memory for the running client; raw received text is
+available through the optional Raw Log.
 Parsed state is updated from incoming server output whether it follows a
 command or arrives as an unsolicited status change; it does not require the
 client to have sent a command immediately beforehand.

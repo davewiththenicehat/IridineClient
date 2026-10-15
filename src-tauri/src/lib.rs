@@ -1,19 +1,19 @@
-use reqwest::cookie::{CookieStore, Jar};
 use chrono::Local;
+use reqwest::cookie::{CookieStore, Jar};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::TcpStream,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
-    },
+    process::{Child, Command},
     sync::OnceLock,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::Duration,
-    process::{Child, Command},
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -27,6 +27,59 @@ struct ClientState {
     login_phase: Arc<Mutex<LoginPhase>>,
     username: Arc<Mutex<Option<String>>>,
     parser: Arc<Mutex<ParserState>>,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ActionOutcome {
+    success: Option<u32>,
+    roll: Option<u32>,
+    hit: Option<bool>,
+    attack: Option<String>,
+    damage: Vec<DamageOutcome>,
+    crit: bool,
+    caused_bleeding: bool,
+    caused_stun: bool,
+    caused_knockdown: bool,
+    triggered_co: bool,
+    broke_bone: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DamageOutcome {
+    damage: String,
+    location: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionRecord {
+    id: String,
+    command_id: String,
+    character: Option<String>,
+    action_name: String,
+    action_type: String,
+    command: String,
+    target: Option<String>,
+    sent_at_ms: i64,
+    busy_started_at_ms: Option<i64>,
+    busy_ended_at_ms: Option<i64>,
+    busy_duration_ms: Option<i64>,
+    outcome: ActionOutcome,
+    state_before: serde_json::Value,
+    state_after: Option<serde_json::Value>,
+    events: Vec<String>,
+    status: String,
+}
+
+#[derive(Clone)]
+struct PendingCommand {
+    command_id: String,
+    command: String,
+    character: Option<String>,
+    sent_at_ms: i64,
+    state_before: serde_json::Value,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -86,6 +139,7 @@ struct CharacterState {
     load_lbs: Option<u32>,
     held_items: BTreeMap<String, String>,
     wielded_items: BTreeMap<String, String>,
+    handed: Option<String>,
     attributes: BTreeMap<String, String>,
     fatigue_condition: Option<String>,
     satiation_condition: Option<String>,
@@ -127,6 +181,10 @@ struct ParserState {
     line_buffer: String,
     pending_capture: Option<String>,
     captured_response_lines: Vec<String>,
+    pending_command: Option<PendingCommand>,
+    active_action: Option<ActionRecord>,
+    action_updates: Vec<ActionRecord>,
+    offensive_color: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -151,17 +209,16 @@ fn ollama_is_running() -> bool {
         .timeout(Duration::from_millis(800))
         .build()
         .ok()
-        .and_then(|client| client
-        .get("http://127.0.0.1:11434/api/tags")
-        .send()
-        .ok())
+        .and_then(|client| client.get("http://127.0.0.1:11434/api/tags").send().ok())
         .map(|response| response.status().is_success())
         .unwrap_or(false)
 }
 
 #[tauri::command]
 fn ensure_local_ai() -> Result<(), String> {
-    if ollama_is_running() { return Ok(()); }
+    if ollama_is_running() {
+        return Ok(());
+    }
 
     let local_path = std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -176,11 +233,15 @@ fn ensure_local_ai() -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    command.spawn().map_err(|error| format!("Ollama is not installed or could not be started: {}", error))?;
+    command
+        .spawn()
+        .map_err(|error| format!("Ollama is not installed or could not be started: {}", error))?;
 
     for _ in 0..80 {
         thread::sleep(Duration::from_millis(250));
-        if ollama_is_running() { return Ok(()); }
+        if ollama_is_running() {
+            return Ok(());
+        }
     }
 
     Err("Ollama was started but did not become available yet.".to_string())
@@ -190,22 +251,32 @@ fn ensure_local_ai() -> Result<(), String> {
 fn ask_local_ai_blocking(request: AiRequest) -> Result<String, String> {
     ensure_local_ai()?;
     let system = "You are the read-only Iridine Client Assistant. Analyze the supplied game screen, server traffic, and logs. Be concise and practical. You may explain events, summarize rooms, identify patterns, and calculate statistics from supplied data. You must not control the character, send game commands, execute scripts, or invent data that is not present in the supplied context.";
-    let prompt = format!("{}\n\nUSER QUESTION:\n{}\n\nCLIENT CONTEXT:\n{}", system, request.prompt, request.context);
+    let prompt = format!(
+        "{}\n\nUSER QUESTION:\n{}\n\nCLIENT CONTEXT:\n{}",
+        system, request.prompt, request.context
+    );
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(180))
         .build()
         .map_err(|error| format!("Could not create local AI client: {}", error))?;
     let request_body = serde_json::json!({ "model": "qwen2.5:3b", "stream": false, "messages": [{ "role": "user", "content": prompt }] });
-    let send_request = || client
-        .post("http://127.0.0.1:11434/api/chat")
-        .json(&request_body)
-        .send();
+    let send_request = || {
+        client
+            .post("http://127.0.0.1:11434/api/chat")
+            .json(&request_body)
+            .send()
+    };
     let response = match send_request() {
         Ok(response) => response,
         Err(first_error) => {
             ensure_local_ai()?;
-            send_request().map_err(|second_error| format!("Could not connect to Ollama after retry: {:?} (first attempt: {:?})", second_error, first_error))?
+            send_request().map_err(|second_error| {
+                format!(
+                    "Could not connect to Ollama after retry: {:?} (first attempt: {:?})",
+                    second_error, first_error
+                )
+            })?
         }
     };
 
@@ -213,7 +284,8 @@ fn ask_local_ai_blocking(request: AiRequest) -> Result<String, String> {
         return Err(format!("Ollama returned HTTP {}", response.status()));
     }
 
-    response.json::<OllamaResponse>()
+    response
+        .json::<OllamaResponse>()
         .map(|value| value.message.content)
         .map_err(|error| format!("Could not read Ollama response: {}", error))
 }
@@ -235,13 +307,7 @@ fn input_mode_for_phase(phase: LoginPhase) -> String {
 
 fn emit_output(app: &AppHandle, text: impl Into<String>, input_mode: Option<String>) {
     let text = text.into();
-    let _ = app.emit(
-        "game-output",
-        ServerOutput {
-            text,
-            input_mode,
-        },
-    );
+    let _ = app.emit("game-output", ServerOutput { text, input_mode });
 }
 
 #[derive(Serialize, Clone)]
@@ -278,6 +344,7 @@ static RAW_HISTORY: OnceLock<Mutex<Vec<RawStreamEvent>>> = OnceLock::new();
 static LOGGING_SETTINGS: OnceLock<Mutex<LoggingSettings>> = OnceLock::new();
 static CHATGPT_BRIDGE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 static AUDIT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ACTION_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_COMMAND_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -302,7 +369,106 @@ fn audit_file_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
         .path()
         .app_data_dir()
         .map_err(|error| format!("Could not locate application data folder: {}", error))?;
+    Ok(directory.join("audit-history.jsonl"))
+}
+
+fn legacy_audit_file_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
     Ok(directory.join("automation-history.jsonl"))
+}
+
+fn action_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
+    Ok(directory.join("action-history.jsonl"))
+}
+
+fn offensive_color_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
+    Ok(directory.join("offensive-color.txt"))
+}
+
+fn is_valid_font_color(color: &str) -> bool {
+    color.len() == 7
+        && color.starts_with('#')
+        && color[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn persist_offensive_color(app: &AppHandle, color: &str) -> Result<(), String> {
+    if !is_valid_font_color(color) {
+        return Err("Cannot save an invalid offensive action color.".to_string());
+    }
+    let path = offensive_color_path(app)?;
+    let directory = path
+        .parent()
+        .ok_or_else(|| "Offensive color path has no parent folder.".to_string())?;
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("Could not create application data folder: {}", error))?;
+    fs::write(path, color)
+        .map_err(|error| format!("Could not save offensive action color: {}", error))
+}
+
+fn combat_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
+    Ok(directory.join("combat.jsonl"))
+}
+
+fn noncombat_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
+    Ok(directory.join("noncombat.jsonl"))
+}
+
+fn is_combat_action_type(action_type: &str) -> bool {
+    action_type.starts_with("combat.") || action_type.starts_with("dual_axes.")
+}
+
+fn is_noncombat_action_type(action_type: &str) -> bool {
+    action_type.starts_with("noncombat.")
+}
+
+fn write_action_record(app: &AppHandle, record: ActionRecord) -> Result<(), String> {
+    let _guard = ACTION_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "Could not lock action history.".to_string())?;
+    let path = if is_combat_action_type(&record.action_type) {
+        combat_history_path(app)?
+    } else if is_noncombat_action_type(&record.action_type) {
+        noncombat_history_path(app)?
+    } else {
+        action_history_path(app)?
+    };
+    let directory = path
+        .parent()
+        .ok_or_else(|| "Action history path has no parent folder.".to_string())?;
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("Could not create action history folder: {}", error))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| format!("Could not open action history: {}", error))?;
+    let mut serialized = serde_json::to_vec(&record)
+        .map_err(|error| format!("Could not serialize action record: {}", error))?;
+    serialized.push(b'\n');
+    file.write_all(&serialized)
+        .map_err(|error| format!("Could not write action record: {}", error))?;
+    let _ = app.emit("action-record", record);
+    Ok(())
 }
 
 fn write_audit_event(app: &AppHandle, event: AuditEvent) -> Result<(), String> {
@@ -338,6 +504,9 @@ fn audit_event(
     command_id: Option<String>,
     details: serde_json::Value,
 ) {
+    if !is_error_audit_event(event_type) {
+        return;
+    }
     let timestamp_ms = Local::now().timestamp_millis();
     let event = AuditEvent {
         id: next_event_id(timestamp_ms),
@@ -354,9 +523,22 @@ fn audit_event(
     }
 }
 
+fn is_error_audit_event(event_type: &str) -> bool {
+    event_type.ends_with(".error") || event_type.ends_with(".failed")
+}
+
 fn ensure_chatgpt_bridge() -> Result<(), String> {
-    let client = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().map_err(|e| e.to_string())?;
-    if client.get(format!("http://127.0.0.1:{}/status", CHATGPT_BRIDGE_PORT)).send().map(|response| response.status().is_success()).unwrap_or(false) {
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| e.to_string())?;
+    if client
+        .get(format!("http://127.0.0.1:{}/status", CHATGPT_BRIDGE_PORT))
+        .send()
+        .map(|response| response.status().is_success())
+        .unwrap_or(false)
+    {
         return Ok(());
     }
     let bridge = CHATGPT_BRIDGE.get_or_init(|| Mutex::new(None));
@@ -377,42 +559,84 @@ fn ensure_chatgpt_bridge() -> Result<(), String> {
                 .map(std::path::PathBuf::from)
                 .map(|path| path.join("nodejs").join("node.exe"))
                 .filter(|path| path.exists())
-                .or_else(|| std::env::var_os("LOCALAPPDATA")
-                    .map(std::path::PathBuf::from)
-                    .map(|path| path.join("Programs").join("nodejs").join("node.exe"))
-                    .filter(|path| path.exists()))
+                .or_else(|| {
+                    std::env::var_os("LOCALAPPDATA")
+                        .map(std::path::PathBuf::from)
+                        .map(|path| path.join("Programs").join("nodejs").join("node.exe"))
+                        .filter(|path| path.exists())
+                })
                 .unwrap_or_else(|| std::path::PathBuf::from("node"));
             let mut command = Command::new(node_executable);
-            command.arg(script).env("IRIDINE_CHATGPT_BRIDGE_PORT", CHATGPT_BRIDGE_PORT.to_string());
-            *guard = Some(command.spawn().map_err(|error| format!("Could not start ChatGPT bridge: {}", error))?);
+            command.arg(script).env(
+                "IRIDINE_CHATGPT_BRIDGE_PORT",
+                CHATGPT_BRIDGE_PORT.to_string(),
+            );
+            *guard = Some(
+                command
+                    .spawn()
+                    .map_err(|error| format!("Could not start ChatGPT bridge: {}", error))?,
+            );
         }
     }
     for _ in 0..20 {
-        if client.get(format!("http://127.0.0.1:{}/status", CHATGPT_BRIDGE_PORT)).send().is_ok() { return Ok(()); }
+        if client
+            .get(format!("http://127.0.0.1:{}/status", CHATGPT_BRIDGE_PORT))
+            .send()
+            .is_ok()
+        {
+            return Ok(());
+        }
         thread::sleep(Duration::from_millis(100));
     }
     Err("ChatGPT bridge did not become available.".to_string())
 }
 
-fn chatgpt_bridge_request(path: &str, method: &str, payload: Option<serde_json::Value>) -> Result<serde_json::Value, String> {
+fn chatgpt_bridge_request(
+    path: &str,
+    method: &str,
+    payload: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
     ensure_chatgpt_bridge()?;
-    let client = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
-    let request = client.request(method.parse().map_err(|e| format!("HTTP method error: {}", e))?, format!("http://127.0.0.1:{}{}", CHATGPT_BRIDGE_PORT, path));
-    let response = if let Some(value) = payload { request.json(&value).send() } else { request.send() }.map_err(|e| format!("ChatGPT bridge request failed: {}", e))?;
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let request = client.request(
+        method
+            .parse()
+            .map_err(|e| format!("HTTP method error: {}", e))?,
+        format!("http://127.0.0.1:{}{}", CHATGPT_BRIDGE_PORT, path),
+    );
+    let response = if let Some(value) = payload {
+        request.json(&value).send()
+    } else {
+        request.send()
+    }
+    .map_err(|e| format!("ChatGPT bridge request failed: {}", e))?;
     let status = response.status();
-    let value = response.json::<serde_json::Value>().map_err(|e| e.to_string())?;
+    let value = response
+        .json::<serde_json::Value>()
+        .map_err(|e| e.to_string())?;
     if !status.is_success() {
-        let message = value.get("error").and_then(|v| v.as_str()).unwrap_or("ChatGPT request failed");
+        let message = value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ChatGPT request failed");
         return Err(format!("{} [bridge_status={}]", message, status));
     }
     Ok(value)
 }
 
 #[tauri::command]
-fn chatgpt_status() -> Result<serde_json::Value, String> { chatgpt_bridge_request("/status", "GET", None) }
+fn chatgpt_status() -> Result<serde_json::Value, String> {
+    chatgpt_bridge_request("/status", "GET", None)
+}
 
 #[tauri::command]
-fn chatgpt_disconnect() -> Result<serde_json::Value, String> { chatgpt_bridge_request("/disconnect", "POST", None) }
+fn chatgpt_disconnect() -> Result<serde_json::Value, String> {
+    chatgpt_bridge_request("/disconnect", "POST", None)
+}
 
 #[tauri::command]
 async fn chatgpt_sign_in() -> Result<serde_json::Value, String> {
@@ -420,14 +644,24 @@ async fn chatgpt_sign_in() -> Result<serde_json::Value, String> {
         chatgpt_bridge_request("/reset-pending", "POST", None)?;
         chatgpt_bridge_request("/signin", "POST", None)
     })
-        .await
-        .map_err(|error| format!("ChatGPT sign-in task failed: {}", error))?
+    .await
+    .map_err(|error| format!("ChatGPT sign-in task failed: {}", error))?
 }
 
 #[tauri::command]
 fn ask_chatgpt(prompt: String, context: String) -> Result<String, String> {
-    let value = chatgpt_bridge_request("/ask", "POST", Some(serde_json::json!({ "prompt": format!("{}\n\nCLIENT CONTEXT:\n{}", prompt, context), "instructions": "You are the read-only Iridine Client Assistant. Be concise. Analyze supplied game output and logs. Never control the character, send commands, or execute scripts." })))?;
-    value.get("text").and_then(|v| v.as_str()).map(str::to_string).ok_or_else(|| "ChatGPT returned no answer.".to_string())
+    let value = chatgpt_bridge_request(
+        "/ask",
+        "POST",
+        Some(
+            serde_json::json!({ "prompt": format!("{}\n\nCLIENT CONTEXT:\n{}", prompt, context), "instructions": "You are the read-only Iridine Client Assistant. Be concise. Analyze supplied game output and logs. Never control the character, send commands, or execute scripts." }),
+        ),
+    )?;
+    value
+        .get("text")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "ChatGPT returned no answer.".to_string())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -442,20 +676,31 @@ struct LoggingSettings {
 
 fn default_logging_settings() -> LoggingSettings {
     let root = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\David".to_string());
-    LoggingSettings { raw_enabled: false, screen_enabled: false, raw_timestamps: false, screen_timestamps: false, raw_folder: format!("{}\\Documents\\Iridine Client\\Logs\\Raw", root), screen_folder: format!("{}\\Documents\\Iridine Client\\Logs\\Screen", root) }
+    LoggingSettings {
+        raw_enabled: false,
+        screen_enabled: false,
+        raw_timestamps: false,
+        screen_timestamps: false,
+        raw_folder: format!("{}\\Documents\\Iridine Client\\Logs\\Raw", root),
+        screen_folder: format!("{}\\Documents\\Iridine Client\\Logs\\Screen", root),
+    }
 }
 
 fn logging_settings() -> &'static Mutex<LoggingSettings> {
     LOGGING_SETTINGS.get_or_init(|| {
         let settings = fs::read_to_string(log_directory().join("logging-settings.json"))
-            .ok().and_then(|value| serde_json::from_str(&value).ok())
+            .ok()
+            .and_then(|value| serde_json::from_str(&value).ok())
             .unwrap_or_else(default_logging_settings);
         Mutex::new(settings)
     })
 }
 
 fn log_raw(app: &AppHandle, direction: &str, text: &str, command_id: Option<String>) {
-    let settings = logging_settings().lock().map(|value| value.clone()).unwrap_or_else(|_| default_logging_settings());
+    let settings = logging_settings()
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_else(|_| default_logging_settings());
     let timestamp = Local::now();
     let timestamp_ms = timestamp.timestamp_millis();
     let event = RawStreamEvent {
@@ -464,43 +709,56 @@ fn log_raw(app: &AppHandle, direction: &str, text: &str, command_id: Option<Stri
         timestamp_ms,
         command_id: command_id.clone(),
     };
-    RAW_HISTORY.get_or_init(|| Mutex::new(Vec::new())).lock().map(|mut history| {
-        history.push(event.clone());
-        let excess = history.len().saturating_sub(5000);
-        if excess > 0 { history.drain(..excess); }
-    }).ok();
+    RAW_HISTORY
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .map(|mut history| {
+            history.push(event.clone());
+            let excess = history.len().saturating_sub(5000);
+            if excess > 0 {
+                history.drain(..excess);
+            }
+        })
+        .ok();
     let _ = app.emit("raw-stream", event.clone());
 
-    if direction == "Receive" {
-        audit_event(
-            app,
-            "game.raw.received",
-            "game",
-            "Raw data received from TEC",
-            command_id,
-            serde_json::json!({ "text": text }),
-        );
+    if !settings.raw_enabled {
+        return;
     }
-
-    if !settings.raw_enabled { return; }
 
     let directory = log_directory();
     if fs::create_dir_all(&directory).is_ok() {
         let path = RAW_LOG_PATH.get_or_init(|| {
             let raw_directory = std::path::PathBuf::from(&settings.raw_folder);
             let _ = fs::create_dir_all(&raw_directory);
-            raw_directory.join(format!("Iridine_RawLog_{}.log", timestamp.format("%Y-%m-%d_%H-%M-%S")))
+            raw_directory.join(format!(
+                "Iridine_RawLog_{}.log",
+                timestamp.format("%Y-%m-%d_%H-%M-%S")
+            ))
         });
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            if settings.raw_timestamps { let _ = writeln!(file, "[{}] {}\n{}", timestamp.format("%Y-%m-%d %H:%M:%S%.3f"), direction, text); }
-            else { let _ = writeln!(file, "{}\n{}", direction, text); }
+            if settings.raw_timestamps {
+                let _ = writeln!(
+                    file,
+                    "[{}] {}\n{}",
+                    timestamp.format("%Y-%m-%d %H:%M:%S%.3f"),
+                    direction,
+                    text
+                );
+            } else {
+                let _ = writeln!(file, "{}\n{}", direction, text);
+            }
         }
     }
 }
 
 #[tauri::command]
 fn get_raw_history() -> Vec<RawStreamEvent> {
-    RAW_HISTORY.get_or_init(|| Mutex::new(Vec::new())).lock().map(|history| history.clone()).unwrap_or_default()
+    RAW_HISTORY
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .map(|history| history.clone())
+        .unwrap_or_default()
 }
 
 #[tauri::command]
@@ -509,26 +767,98 @@ fn get_audit_history(app: AppHandle) -> Result<Vec<AuditEvent>, String> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .map_err(|_| "Could not lock audit history.".to_string())?;
-    let path = audit_file_path(&app)?;
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("Could not read audit history: {}", error)),
-    };
+    let paths = [legacy_audit_file_path(&app)?, audit_file_path(&app)?];
     let mut events = VecDeque::with_capacity(2000);
-    for (index, line) in BufReader::new(file).lines().enumerate() {
-        let line = line.map_err(|error| {
-            format!("Could not read audit history line {}: {}", index + 1, error)
-        })?;
-        let event = serde_json::from_str(&line).map_err(|error| {
-            format!("Could not parse audit history line {}: {}", index + 1, error)
-        })?;
-        if events.len() == 2000 {
-            events.pop_front();
+    for path in paths {
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Could not read audit history {}: {}",
+                    path.display(),
+                    error
+                ));
+            }
+        };
+        for (index, line) in BufReader::new(file).lines().enumerate() {
+            let line = line.map_err(|error| {
+                format!(
+                    "Could not read audit history {} line {}: {}",
+                    path.display(),
+                    index + 1,
+                    error
+                )
+            })?;
+            let event = serde_json::from_str::<AuditEvent>(&line).map_err(|error| {
+                format!(
+                    "Could not parse audit history {} line {}: {}",
+                    path.display(),
+                    index + 1,
+                    error
+                )
+            })?;
+            if !is_error_audit_event(&event.event_type) {
+                continue;
+            }
+            if events.len() == 2000 {
+                events.pop_front();
+            }
+            events.push_back(event);
         }
-        events.push_back(event);
     }
     Ok(events.into_iter().collect())
+}
+
+#[tauri::command]
+fn get_action_history(app: AppHandle) -> Result<Vec<ActionRecord>, String> {
+    let _guard = ACTION_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "Could not lock action history.".to_string())?;
+    let mut latest = BTreeMap::new();
+    for path in [
+        action_history_path(&app)?,
+        combat_history_path(&app)?,
+        noncombat_history_path(&app)?,
+    ] {
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "Could not read action history {}: {}",
+                    path.display(),
+                    error
+                ));
+            }
+        };
+        for (index, line) in BufReader::new(file).lines().enumerate() {
+            let line = line.map_err(|error| {
+                format!(
+                    "Could not read action history {} line {}: {}",
+                    path.display(),
+                    index + 1,
+                    error
+                )
+            })?;
+            let record = serde_json::from_str::<ActionRecord>(&line).map_err(|error| {
+                format!(
+                    "Could not parse action history {} line {}: {}",
+                    path.display(),
+                    index + 1,
+                    error
+                )
+            })?;
+            latest.insert(record.id.clone(), record);
+        }
+    }
+    let mut records: Vec<_> = latest.into_values().collect();
+    records.sort_by_key(|record| record.sent_at_ms);
+    if records.len() > 2000 {
+        records.drain(..records.len() - 2000);
+    }
+    Ok(records)
 }
 
 #[tauri::command]
@@ -549,6 +879,577 @@ fn parser_snapshot(parser: &ParserState) -> ParserSnapshot {
     }
 }
 
+fn action_state_snapshot(parser: &ParserState) -> serde_json::Value {
+    parser
+        .active_character
+        .as_ref()
+        .and_then(|name| parser.characters.get(name))
+        .map(|character| {
+            serde_json::json!({
+                "health": character.health_percent,
+                "healthPoints": character.health_current,
+                "healthMax": character.health_max,
+                "fatigue": character.fatigue_percent,
+                "satiation": character.satiation_status,
+                "encumbrance": character.encumbrance_status,
+                "lighting": character.lighting,
+                "stance": character.stance,
+                "target": character.target,
+                "position": character.position,
+                "stunned": character.stunned,
+                "hydrationCondition": character.hydration_condition,
+                "wieldedItems": character.wielded_items
+            })
+        })
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+fn dual_axes_action(command: &str) -> Option<(&'static str, &'static str)> {
+    let alias = command.split_whitespace().next()?.to_ascii_lowercase();
+    Some(match alias.as_str() {
+        "harrowguard" => (
+            "Dual Axes Harrower's Guard Stance",
+            "dual_axes.harrowers_guard",
+        ),
+        "offchop" => ("Dual Axes Offhand Chop", "dual_axes.offhand_chop"),
+        "offpivot" => (
+            "Dual Axes Offhand Pivoting Jab",
+            "dual_axes.offhand_pivoting_jab",
+        ),
+        "rotchop" => ("Dual Axes Rotating Chop", "dual_axes.rotating_chop"),
+        "flankhew" => ("Dual Axes Flank Hew", "dual_axes.flank_hew"),
+        "handcleave" => ("Dual Axes Hand Cleave", "dual_axes.hand_cleave"),
+        "offcrush" => ("Dual Axes Offhand Crush", "dual_axes.offhand_crush"),
+        "onslaught" => ("Dual Axes Onslaught", "dual_axes.onslaught"),
+        "pollsmash" => ("Dual Axes Poll Smash", "dual_axes.poll_smash"),
+        "sunderchop" => ("Dual Axes Sundering Chop", "dual_axes.sundering_chop"),
+        "sweepcleave" => ("Dual Axes Sweeping Cleave", "dual_axes.sweeping_cleave"),
+        "wolfshew" => ("Dual Axes Wolf's Hew", "dual_axes.wolfs_hew"),
+        "fhack" => ("Dual Axes Frenzied Hack", "dual_axes.frenzied_hack"),
+        "harrow" => ("Dual Axes Harrowing", "dual_axes.harrowing"),
+        "twinfangs" => ("Dual Axes Twin Fangs", "dual_axes.twin_fangs"),
+        "wolfsgyre" => ("Dual Axes Wolf's Gyre", "dual_axes.wolfs_gyre"),
+        _ => return None,
+    })
+}
+
+fn classify_action_output(line: &str) -> Option<(&'static str, &'static str)> {
+    let lower = line.to_lowercase();
+    if lower.contains("rapid, alternating sequence of heavy chops") {
+        Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
+    } else if lower.contains("snapping a vicious chop into") {
+        Some(("Dual Axes Offhand Chop", "dual_axes.offhand_chop"))
+    } else if lower.contains("pivot sharply on your lead foot") && lower.contains("top horn") {
+        Some((
+            "Dual Axes Offhand Pivoting Jab",
+            "dual_axes.offhand_pivoting_jab",
+        ))
+    } else if lower.contains("driving a rotating chop") {
+        Some(("Dual Axes Rotating Chop", "dual_axes.rotating_chop"))
+    } else if lower.contains("slam the blunt poll") {
+        Some(("Dual Axes Offhand Crush", "dual_axes.offhand_crush"))
+    } else if lower.contains("sudden, erratic arc") {
+        Some(("Dual Axes Onslaught", "dual_axes.onslaught"))
+    } else if lower.contains("heavy poll") && lower.contains("heavy smash") {
+        Some(("Dual Axes Poll Smash", "dual_axes.poll_smash"))
+    } else if lower.contains("low, wide cleaving arc") || lower.contains("low cleave") {
+        Some(("Dual Axes Sweeping Cleave", "dual_axes.sweeping_cleave"))
+    } else if lower.contains("you take up a menacing, rhythmic harrower's guard") {
+        Some((
+            "Dual Axes Harrower's Guard Stance",
+            "dual_axes.harrowers_guard",
+        ))
+    } else {
+        None
+    }
+}
+
+fn is_non_action_command(command: &str) -> bool {
+    let alias = command
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        alias.as_str(),
+        "l" | "look"
+            | "stats"
+            | "cond"
+            | "condition"
+            | "skills"
+            | "iw"
+            | "ih"
+            | "inhand"
+            | "get"
+            | "take"
+            | "put"
+            | "wield"
+            | "unwield"
+            | "pos"
+            | "inventory"
+            | "inv"
+            | "i"
+            | "who"
+            | "where"
+            | "map"
+            | "help"
+            | "say"
+            | "tell"
+            | "whisper"
+    )
+}
+
+fn make_action_record(
+    pending: PendingCommand,
+    action_name: &str,
+    action_type: &str,
+) -> ActionRecord {
+    let target = pending
+        .command
+        .split_once(char::is_whitespace)
+        .map(|(_, target)| target.trim().to_string())
+        .filter(|target| !target.is_empty());
+    ActionRecord {
+        id: format!("action_{}", pending.command_id),
+        command_id: pending.command_id,
+        character: pending.character.clone(),
+        action_name: action_name.to_string(),
+        action_type: action_type.to_string(),
+        command: pending.command,
+        target,
+        sent_at_ms: pending.sent_at_ms,
+        busy_started_at_ms: None,
+        busy_ended_at_ms: None,
+        busy_duration_ms: None,
+        outcome: ActionOutcome::default(),
+        state_before: pending.state_before,
+        state_after: None,
+        events: vec!["command.sent".to_string()],
+        status: "sent".to_string(),
+    }
+}
+
+fn begin_action_command(
+    parser_state: &Arc<Mutex<ParserState>>,
+    command_id: &str,
+    command: &str,
+) -> Result<(), String> {
+    let mut parser = parser_state
+        .lock()
+        .map_err(|_| "Could not lock parser state to track action.".to_string())?;
+    let timestamp_ms = Local::now().timestamp_millis();
+    let classified = dual_axes_action(command);
+    let pending = PendingCommand {
+        command_id: command_id.to_string(),
+        command: command.trim().to_string(),
+        character: parser.active_character.clone(),
+        sent_at_ms: timestamp_ms,
+        state_before: action_state_snapshot(&parser),
+    };
+    if let Some((action_name, action_type)) = classified {
+        if let Some(mut previous) = parser.active_action.take() {
+            previous.status = "superseded".to_string();
+            previous.state_after = Some(action_state_snapshot(&parser));
+            parser.action_updates.push(previous);
+        }
+        parser.pending_command = Some(pending.clone());
+        let record = make_action_record(pending, action_name, action_type);
+        parser.action_updates.push(record.clone());
+        parser.active_action = Some(record);
+    } else if parser.active_action.is_none() {
+        parser.pending_command = Some(pending);
+    }
+    Ok(())
+}
+
+fn parse_success_result(line: &str) -> Option<(u32, Option<u32>)> {
+    let start = line.find("[Success:")?;
+    let end = line[start..].find(']')? + start;
+    let fields = line[start + "[Success:".len()..end].trim();
+    let (success_text, roll_text) = fields
+        .split_once(',')
+        .map(|(success, roll)| (success.trim(), Some(roll.trim())))
+        .unwrap_or((fields, None));
+    let success = success_text
+        .parse::<u32>()
+        .ok()
+        .filter(|value| (1..=100).contains(value))?;
+    let roll = roll_text
+        .map(|value| {
+            let (label, value) = value.split_once(':')?;
+            label
+                .trim()
+                .eq_ignore_ascii_case("roll")
+                .then(|| value.trim().parse::<u32>().ok())
+                .flatten()
+        })
+        .flatten()
+        .filter(|value| (1..=100).contains(value));
+    if roll_text.is_some() && roll.is_none() {
+        return None;
+    }
+    Some((success, roll))
+}
+
+fn html_color_at_success(line: &str) -> Option<String> {
+    let success_index = line.find("[Success:")?;
+    let prefix = &line[..success_index];
+    let lower_prefix = prefix.to_ascii_lowercase();
+    let tag_start = lower_prefix.rfind("<font")?;
+    let tag_end = line[tag_start..].find('>')? + tag_start;
+    let tag = &line[tag_start..tag_end];
+    let lower_tag = tag.to_ascii_lowercase();
+    let color_index = lower_tag.find("color")? + "color".len();
+    let attribute = tag.get(color_index..)?.trim_start();
+    let value = attribute.strip_prefix('=')?.trim_start();
+    let quote = value.chars().next()?;
+    let color = if quote == '"' || quote == '\'' {
+        let value = &value[quote.len_utf8()..];
+        value.get(..value.find(quote)?)?
+    } else {
+        value
+            .split(|character: char| character.is_whitespace() || character == '>')
+            .next()?
+    };
+    (!color.is_empty()).then(|| color.to_ascii_lowercase())
+}
+
+fn is_defensive_action_text(action_text: &str) -> bool {
+    let lower = action_text.to_ascii_lowercase();
+    [
+        "you duck",
+        "you parry",
+        "you block",
+        "you dodge",
+        "you evade",
+        "you avoid",
+        "you deflect",
+        "you sidestep",
+        "you twist",
+        "you step",
+        "you stumble",
+        "you reel",
+        "you brace",
+        "you catch",
+        "your shield",
+        "your armor",
+        "passes over your head",
+        "passes wide of you",
+    ]
+    .iter()
+    .any(|pattern| lower.contains(pattern))
+}
+
+fn action_result_kind(
+    parser: &mut ParserState,
+    source_line: &str,
+    line: &str,
+) -> Option<&'static str> {
+    let (_, roll) = parse_success_result(line)?;
+    let action_text = line
+        .split_once(']')
+        .map(|(_, action)| action.trim_start())
+        .unwrap_or_default();
+    let starts_with_you = action_text.to_ascii_lowercase().starts_with("you ");
+    if let Some(color) = html_color_at_success(source_line) {
+        if parser.offensive_color.is_none() && starts_with_you && roll.is_some() {
+            parser.offensive_color = Some(color.clone());
+        }
+        if parser.offensive_color.as_deref() == Some(color.as_str()) && starts_with_you {
+            return Some("combat.offense");
+        }
+        if parser
+            .offensive_color
+            .as_deref()
+            .is_some_and(|offensive_color| offensive_color != color)
+            && !starts_with_you
+            && is_defensive_action_text(action_text)
+        {
+            return Some("combat.defense");
+        }
+        return None;
+    }
+    source_line
+        .trim_start()
+        .starts_with("[Success:")
+        .then_some("noncombat")
+}
+
+fn parse_damage_outcomes(line: &str) -> Vec<DamageOutcome> {
+    let lower = line.to_ascii_lowercase();
+    let mut outcomes = Vec::new();
+    let mut search_from = 0;
+    while search_from < line.len() {
+        let next_a = lower[search_from..]
+            .find("suffers a ")
+            .map(|index| (search_from + index, "suffers a ".len()));
+        let next_an = lower[search_from..]
+            .find("suffers an ")
+            .map(|index| (search_from + index, "suffers an ".len()));
+        let Some((phrase_start, phrase_length)) = [next_a, next_an]
+            .into_iter()
+            .flatten()
+            .min_by_key(|(index, _)| *index)
+        else {
+            break;
+        };
+        let start = phrase_start + phrase_length;
+        let end_sentence = lower[start..]
+            .find(['.', '!', '?'])
+            .map(|index| start + index)
+            .unwrap_or(line.len());
+        let Some(to_index) = lower[start..end_sentence].find(" to ") else {
+            search_from = start;
+            continue;
+        };
+        let damage_end = start + to_index;
+        let damage = line[start..damage_end].trim();
+        let location_start = damage_end + " to ".len();
+        let location = line[location_start..end_sentence]
+            .trim()
+            .trim_end_matches(['.', '!', '?'])
+            .trim();
+        let location = strip_location_article(location);
+        if !damage.is_empty() {
+            outcomes.push(DamageOutcome {
+                damage: damage.to_string(),
+                location: (!location.is_empty()).then(|| location.to_string()),
+            });
+        }
+        search_from = end_sentence.saturating_add(1);
+    }
+
+    if outcomes.is_empty() {
+        let mut start = 0;
+        while let Some(relative_index) = lower[start..].find("absorb") {
+            let index = start + relative_index;
+            let sentence_start = lower[..index]
+                .rfind(['.', '!', '?'])
+                .map(|position| position + 1)
+                .unwrap_or(0);
+            let sentence_end = lower[index..]
+                .find(['.', '!', '?'])
+                .map(|position| index + position)
+                .unwrap_or(line.len());
+            let damage = line[sentence_start..sentence_end].trim();
+            if !damage.is_empty() {
+                outcomes.push(DamageOutcome {
+                    damage: damage.to_string(),
+                    location: None,
+                });
+            }
+            start = sentence_end.saturating_add(1);
+            if start >= line.len() {
+                break;
+            }
+        }
+    }
+    outcomes
+}
+
+fn strip_location_article(location: &str) -> &str {
+    [
+        "his ", "her ", "its ", "their ", "your ", "the ", "a ", "an ",
+    ]
+    .iter()
+    .find_map(|prefix| {
+        location
+            .get(..prefix.len())
+            .filter(|start| start.eq_ignore_ascii_case(prefix))
+            .map(|_| &location[prefix.len()..])
+    })
+    .unwrap_or(location)
+}
+
+fn update_action_outcome(action: &mut ActionRecord, line: &str, is_result_line: bool) {
+    if line.contains("[Success:") && !is_result_line {
+        return;
+    }
+    let lower = line.to_lowercase();
+    if is_result_line {
+        if let Some((success, roll)) = parse_success_result(line) {
+            if !action.action_type.starts_with("combat.") || success >= 5 {
+                action.outcome.success = Some(success);
+                action.outcome.roll = roll;
+            }
+            if roll.is_some()
+                && (!action.action_type.starts_with("combat.") || success >= 5)
+                && !action.action_type.starts_with("noncombat.")
+            {
+                action.outcome.hit = Some(if action.action_type == "combat.defense" {
+                    !(lower.contains(" but fail")
+                        || lower.contains(" pass over your head")
+                        || lower.contains(" passes over your head"))
+                } else {
+                    !(lower.contains(" but miss") || lower.contains(" but misses"))
+                });
+            }
+        }
+        if action.action_type.starts_with("combat.") {
+            action.outcome.attack = Some(line.trim().to_string());
+            action.outcome.damage = parse_damage_outcomes(line);
+        }
+    }
+    action.outcome.crit |= lower.contains("critical hit");
+    action.outcome.caused_bleeding |= lower.contains("bleed");
+    action.outcome.caused_stun |= lower.contains("stun");
+    action.outcome.caused_knockdown |= lower.contains("knock")
+        || lower.contains("knocks it sprawling")
+        || lower.contains("to the ground");
+    action.outcome.triggered_co |= lower.contains("exploit a gap in its defenses");
+    action.outcome.broke_bone |= (lower.contains("break") || lower.contains("broken"))
+        && lower.contains("bone")
+        || lower.contains("fracture");
+    if action.target.is_none() && action.action_type != "combat.defense" {
+        if let Some(target) = infer_combat_target(line) {
+            action.target = Some(target);
+        }
+    }
+}
+
+fn ensure_action_for_result(
+    parser: &mut ParserState,
+    source_line: &str,
+    line: &str,
+    timestamp_ms: i64,
+) -> Option<&'static str> {
+    let Some(result_kind) = action_result_kind(parser, source_line, line) else {
+        return None;
+    };
+    let classified = (result_kind == "combat.offense")
+        .then(|| classify_action_output(line))
+        .flatten();
+    if let Some(action) = parser.active_action.as_mut() {
+        if result_kind == "combat.defense" {
+            action.action_name = "Defensive Action".to_string();
+            action.action_type = "combat.defense".to_string();
+            action.target = action.character.clone();
+        } else if let Some((action_name, action_type)) = classified {
+            action.action_name = action_name.to_string();
+            action.action_type = action_type.to_string();
+        } else if action.action_type == "action.unclassified" {
+            if result_kind == "combat.offense" {
+                action.action_name = "Combat Action".to_string();
+                action.action_type = "combat.unclassified".to_string();
+            } else {
+                action.action_name = "Non-combat Skill Action".to_string();
+                action.action_type = "noncombat.unclassified".to_string();
+            }
+        }
+        parser.action_updates.push(action.clone());
+        return Some(result_kind);
+    }
+    let pending = parser.pending_command.clone().or_else(|| {
+        (result_kind == "combat.defense").then(|| PendingCommand {
+            command_id: next_command_id(timestamp_ms),
+            command: "defense".to_string(),
+            character: parser.active_character.clone(),
+            sent_at_ms: timestamp_ms,
+            state_before: action_state_snapshot(parser),
+        })
+    });
+    if let Some(pending) = pending {
+        if timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
+            && !is_non_action_command(&pending.command)
+        {
+            let (name, kind) = if result_kind == "combat.defense" {
+                ("Defensive Action", "combat.defense")
+            } else {
+                classified.unwrap_or_else(|| {
+                    if result_kind == "combat.offense" {
+                        ("Combat Action", "combat.unclassified")
+                    } else {
+                        ("Non-combat Skill Action", "noncombat.unclassified")
+                    }
+                })
+            };
+            let mut action = make_action_record(pending, name, kind);
+            if result_kind == "combat.defense" {
+                action.target = action.character.clone();
+            }
+            action.status = "result_received".to_string();
+            parser.active_action = Some(action.clone());
+            parser.action_updates.push(action);
+        }
+    }
+    Some(result_kind)
+}
+
+fn ensure_action_for_busy_start(parser: &mut ParserState, line: &str, timestamp_ms: i64) {
+    let lower = line.to_lowercase();
+    let starts_busy = lower.contains("you will be busy for")
+        || lower.contains("you are busy for")
+        || lower.contains("you will be busy");
+    if !starts_busy || parser.active_action.is_some() {
+        return;
+    }
+    if let Some(pending) = parser.pending_command.clone() {
+        if timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
+            && !is_non_action_command(&pending.command)
+        {
+            let (action_name, action_type) = dual_axes_action(&pending.command)
+                .unwrap_or(("Unclassified Action", "action.unclassified"));
+            let mut action = make_action_record(pending, action_name, action_type);
+            action.status = "busy".to_string();
+            parser.action_updates.push(action.clone());
+            parser.active_action = Some(action);
+        }
+    }
+}
+
+fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_result_line: bool) {
+    let synthetic_defense = is_result_line
+        && parser
+            .active_action
+            .as_ref()
+            .is_some_and(|action| action.command == "defense");
+    let state_after = synthetic_defense.then(|| action_state_snapshot(parser));
+    if let Some(action) = parser.active_action.as_mut() {
+        update_action_outcome(action, parsed_line, is_result_line);
+        if action.outcome.hit.is_some() {
+            action.status = "result_received".to_string();
+        }
+        if synthetic_defense {
+            action.state_after = state_after;
+            action.status = "completed".to_string();
+        }
+        parser.action_updates.push(action.clone());
+    }
+    if synthetic_defense {
+        parser.active_action = None;
+    }
+}
+
+fn latest_action_updates(updates: Vec<ActionRecord>) -> Vec<ActionRecord> {
+    let mut latest = BTreeMap::new();
+    for record in updates {
+        latest.insert(record.id.clone(), record);
+    }
+    let mut records: Vec<_> = latest.into_values().collect();
+    records.sort_by_key(|record| record.sent_at_ms);
+    records
+}
+
+fn flush_action_updates(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>) {
+    let updates = match parser_state.lock() {
+        Ok(mut parser) => std::mem::take(&mut parser.action_updates),
+        Err(_) => {
+            let _ = app.emit(
+                "action-history-error",
+                "Could not lock parser state to save action history.",
+            );
+            return;
+        }
+    };
+    let updates = latest_action_updates(updates);
+    for record in updates {
+        if let Err(error) = write_action_record(app, record) {
+            eprintln!("Action history write failed: {}", error);
+            let _ = app.emit("action-history-error", error);
+        }
+    }
+}
+
 fn push_parser_event(
     parser: &mut ParserState,
     event_type: &str,
@@ -559,6 +1460,23 @@ fn push_parser_event(
     data: serde_json::Value,
 ) -> ParserEvent {
     let timestamp_ms = Local::now().timestamp_millis();
+    if event_type == "character.busy.started" && parser.active_action.is_none() {
+        if let Some(pending) = parser.pending_command.clone() {
+            if timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
+                && !is_non_action_command(&pending.command)
+            {
+                let (action_name, action_type) = dual_axes_action(&pending.command)
+                    .unwrap_or(("Unclassified Action", "action.unclassified"));
+                let mut action = make_action_record(pending, action_name, action_type);
+                action.busy_started_at_ms = Some(timestamp_ms);
+                action.status = "busy".to_string();
+                parser.action_updates.push(action.clone());
+                parser.active_action = Some(action);
+            }
+        }
+    }
+    let action_state_after =
+        (event_type == "character.busy.ended").then(|| action_state_snapshot(parser));
     let event = ParserEvent {
         id: next_command_id(timestamp_ms),
         timestamp_ms,
@@ -571,6 +1489,37 @@ fn push_parser_event(
     };
     parser.events.push_back(event.clone());
     parser.unemitted_events.push(event.clone());
+    if let Some(action) = parser.active_action.as_mut() {
+        if !action.events.iter().any(|existing| existing == event_type) {
+            action.events.push(event_type.to_string());
+        }
+        if event_type == "character.busy.started" && action.busy_started_at_ms.is_none() {
+            action.busy_started_at_ms = Some(timestamp_ms);
+            action.status = "busy".to_string();
+        } else if event_type == "character.busy.ended" {
+            action.busy_ended_at_ms = Some(timestamp_ms);
+            let start = action.busy_started_at_ms.unwrap_or(action.sent_at_ms);
+            action.busy_duration_ms = Some(timestamp_ms.saturating_sub(start));
+            action.state_after = action_state_after;
+            action.status = "completed".to_string();
+        }
+        parser.action_updates.push(action.clone());
+    }
+    if event_type == "character.busy.ended" {
+        let completed_command_id = parser
+            .active_action
+            .as_ref()
+            .map(|action| action.command_id.clone());
+        parser.active_action = None;
+        if parser
+            .pending_command
+            .as_ref()
+            .zip(completed_command_id.as_ref())
+            .is_some_and(|(pending, completed)| &pending.command_id == completed)
+        {
+            parser.pending_command = None;
+        }
+    }
     if parser.events.len() > 500 {
         parser.events.pop_front();
     }
@@ -685,7 +1634,9 @@ fn parse_attribute_values(line: &str) -> Vec<(String, String)> {
         .iter()
         .filter_map(|attribute| {
             let label = format!("{}:", attribute.to_lowercase());
-            lower.find(&label).map(|start| (start, start + label.len(), *attribute))
+            lower
+                .find(&label)
+                .map(|start| (start, start + label.len(), *attribute))
         })
         .collect();
     labels.sort_by_key(|(start, _, _)| *start);
@@ -768,17 +1719,46 @@ fn parse_held_items(line: &str) -> Option<BTreeMap<String, String>> {
     ]))
 }
 
-fn parse_wielded_item(line: &str) -> Option<(String, String)> {
+fn parse_acquired_item(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let prefix_length = if lower.starts_with("you take ") && !lower.starts_with("you take up ") {
+        "you take ".len()
+    } else if lower.starts_with("you get ") {
+        "you get ".len()
+    } else {
+        return None;
+    };
+    let remainder = line[prefix_length..].trim();
+    let item = remainder
+        .split_once(" from ")
+        .map(|(item, _)| item)
+        .unwrap_or(remainder)
+        .trim()
+        .trim_end_matches(['.', '!', '?'])
+        .trim();
+    (!item.is_empty()).then(|| item.to_string())
+}
+
+fn parse_wielded_items(line: &str) -> Option<Vec<(String, String)>> {
     let lower = line.to_lowercase();
     let prefix_length = if lower.starts_with("you are wielding ") {
         "you are wielding ".len()
     } else if lower.starts_with("you wield ") {
         "you wield ".len()
+    } else if lower.starts_with("you grab onto ") {
+        "you grab onto ".len()
     } else {
         return None;
     };
     let remainder = &line[prefix_length..];
     let lower_remainder = &lower[prefix_length..];
+    if let Some(index) = lower_remainder.find(" in both hands") {
+        let item = remainder[..index].trim().trim_end_matches('.').to_string();
+        return Some(vec![
+            ("left".to_string(), item.clone()),
+            ("right".to_string(), item),
+        ]);
+    }
     for (marker, hand) in [
         (" in your left hand", "left"),
         (" with your left hand", "left"),
@@ -786,10 +1766,10 @@ fn parse_wielded_item(line: &str) -> Option<(String, String)> {
         (" with your right hand", "right"),
     ] {
         if let Some(index) = lower_remainder.find(marker) {
-            return Some((
+            return Some(vec![(
                 hand.to_string(),
                 remainder[..index].trim().trim_end_matches('.').to_string(),
-            ));
+            )]);
         }
     }
     None
@@ -880,6 +1860,13 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
     }
     let lower = line.to_lowercase();
     let now = Local::now().timestamp_millis();
+    ensure_action_for_busy_start(parser, &line, now);
+    let action_result = if line.starts_with("[Success:") {
+        ensure_action_for_result(parser, source_line, &line, now)
+    } else {
+        None
+    };
+    update_active_action_line(parser, &line, action_result.is_some());
 
     if let Some(load) = lower
         .strip_prefix("load:")
@@ -892,7 +1879,10 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
         .and_then(|value| value.parse::<u32>().ok())
     {
         let previous = parser.active_character.as_ref().and_then(|name| {
-            parser.characters.get(name).and_then(|character| character.load_lbs)
+            parser
+                .characters
+                .get(name)
+                .and_then(|character| character.load_lbs)
         });
         if let Some(name) = parser.active_character.as_ref() {
             if let Some(character) = parser.characters.get_mut(name) {
@@ -962,23 +1952,33 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
                 match metric {
                     "health" => {
                         character.health_percent = value.parse().ok();
-                        character.state_confidence.insert("health_percent".to_string(), "confirmed".to_string());
+                        character
+                            .state_confidence
+                            .insert("health_percent".to_string(), "confirmed".to_string());
                     }
                     "fatigue" => {
                         character.fatigue_percent = value.parse().ok();
-                        character.state_confidence.insert("fatigue_percent".to_string(), "confirmed".to_string());
+                        character
+                            .state_confidence
+                            .insert("fatigue_percent".to_string(), "confirmed".to_string());
                     }
                     "satiation" => {
                         character.satiation_status = Some(value.clone());
-                        character.state_confidence.insert("satiation".to_string(), "confirmed".to_string());
+                        character
+                            .state_confidence
+                            .insert("satiation".to_string(), "confirmed".to_string());
                     }
                     "encumbrance" => {
                         character.encumbrance_status = Some(value.clone());
-                        character.state_confidence.insert("encumbrance".to_string(), "confirmed".to_string());
+                        character
+                            .state_confidence
+                            .insert("encumbrance".to_string(), "confirmed".to_string());
                     }
                     "lighting" => {
                         character.lighting = Some(value.clone());
-                        character.state_confidence.insert("lighting".to_string(), "confirmed".to_string());
+                        character
+                            .state_confidence
+                            .insert("lighting".to_string(), "confirmed".to_string());
                     }
                     _ => unreachable!(),
                 }
@@ -1026,9 +2026,7 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
         character
             .state_confidence
             .insert("identity".to_string(), "inferred".to_string());
-        parser
-            .characters
-            .insert(character.name.clone(), character);
+        parser.characters.insert(character.name.clone(), character);
         push_parser_event(
             parser,
             "character.identity.inferred",
@@ -1061,10 +2059,9 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
                         capture.as_str(),
                         "skills" | "stats" | "condition" | "inhand" | "weight"
                     ) {
-                        character.state_confidence.insert(
-                            format!("{capture}_response"),
-                            "confirmed".to_string(),
-                        );
+                        character
+                            .state_confidence
+                            .insert(format!("{capture}_response"), "confirmed".to_string());
                         character.last_updated_ms = Some(now);
                     }
                 }
@@ -1085,18 +2082,85 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
         update_wielded_items(parser, character_name.clone(), BTreeMap::new(), &line);
     } else if let Some(held_items) = parse_held_items(&line) {
         update_held_items(parser, character_name.clone(), held_items, &line);
+    } else if let Some(item) = parse_acquired_item(&line) {
+        if let Some(name) = character_name.as_ref() {
+            if let Some(character) = parser.characters.get(name) {
+                let primary_hand = character.handed.as_deref().unwrap_or("left");
+                let off_hand = if primary_hand == "left" {
+                    "right"
+                } else {
+                    "left"
+                };
+                let hand_is_occupied = |hand: &str| {
+                    character
+                        .wielded_items
+                        .get(hand)
+                        .or_else(|| character.held_items.get(hand))
+                        .is_some_and(|item| !item.eq_ignore_ascii_case("nothing"))
+                };
+                let destination = if !hand_is_occupied(primary_hand) {
+                    Some(primary_hand)
+                } else if !hand_is_occupied(off_hand) {
+                    Some(off_hand)
+                } else {
+                    None
+                };
+                if let Some(hand) = destination {
+                    let mut held_items = character.held_items.clone();
+                    held_items.insert(hand.to_string(), item);
+                    update_held_items(parser, character_name.clone(), held_items, &line);
+                }
+            }
+        }
     }
 
-    if let Some((hand, item)) = parse_wielded_item(&line) {
+    if let Some((_, handed)) = line
+        .split_once("Handed:")
+        .or_else(|| line.split_once("handed:"))
+    {
+        let handed = handed
+            .split_whitespace()
+            .next()
+            .map(str::to_ascii_lowercase)
+            .filter(|handed| matches!(handed.as_str(), "left" | "right"));
+        if let (Some(name), Some(handed)) = (character_name.as_ref(), handed) {
+            let previous = parser
+                .characters
+                .get(name)
+                .and_then(|character| character.handed.clone());
+            if previous.as_deref() != Some(handed.as_str()) {
+                if let Some(character) = parser.characters.get_mut(name) {
+                    character.handed = Some(handed.clone());
+                    character
+                        .state_confidence
+                        .insert("handed".to_string(), "confirmed".to_string());
+                    character.last_updated_ms = Some(now);
+                }
+                push_parser_event(
+                    parser,
+                    "character.handed.changed",
+                    character_name.clone(),
+                    &line,
+                    "confirmed",
+                    false,
+                    serde_json::json!({ "previous": previous, "handed": handed }),
+                );
+            }
+        }
+    }
+
+    if let Some(items) = parse_wielded_items(&line) {
         let mut wielded = character_name
             .as_ref()
             .and_then(|name| parser.characters.get(name))
             .map(|character| character.wielded_items.clone())
             .unwrap_or_default();
-        if item.is_empty() {
-            wielded.remove(&hand);
-        } else {
-            wielded.insert(hand, item);
+        for (hand, item) in items {
+            if item.is_empty() {
+                wielded.remove(&hand);
+            } else {
+                wielded.insert(hand, item);
+            }
         }
         update_wielded_items(parser, character_name.clone(), wielded, &line);
     } else if lower.starts_with("you put ") {
@@ -1105,8 +2169,8 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
             if let Some(character) = parser.characters.get(name) {
                 let mut wielded = character.wielded_items.clone();
                 wielded.retain(|_, item| {
-                    let item = normalized_item_name(item);
-                    item.is_empty() || !line_lower.contains(&item)
+                    let normalized = normalized_item_name(item);
+                    normalized.is_empty() || !line_lower.contains(&normalized)
                 });
                 let mut held = character.held_items.clone();
                 held.retain(|_, item| {
@@ -1117,16 +2181,59 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
                 update_held_items(parser, character_name.clone(), held, &line);
             }
         }
-    } else if let Some(item) = lower.strip_prefix("you stop wielding ").map(|_| {
-        line["you stop wielding ".len()..].trim().trim_end_matches('.')
-    }) {
+    } else if let Some(item) = lower
+        .strip_prefix("you stop wielding ")
+        .map(|_| &line["you stop wielding ".len()..])
+    {
+        let mut wielded = character_name
+            .as_ref()
+            .and_then(|name| parser.characters.get(name))
+            .map(|character| character.wielded_items.clone())
+            .unwrap_or_default();
+        let item = normalized_item_name(item);
+        wielded.retain(|_, existing| normalized_item_name(existing) != item);
+        update_wielded_items(parser, character_name.clone(), wielded, &line);
+    } else if lower.starts_with("you release ") && lower.contains(" with your off hand") {
+        let item = line["you release ".len()..]
+            .split_once(" with your off hand")
+            .map(|(item, _)| normalized_item_name(item));
+        let handed = character_name
+            .as_ref()
+            .and_then(|name| parser.characters.get(name))
+            .and_then(|character| character.handed.as_deref());
+        if let Some(item) = item {
+            let off_hand = if handed == Some("left") {
+                "right"
+            } else {
+                "left"
+            };
             let mut wielded = character_name
                 .as_ref()
                 .and_then(|name| parser.characters.get(name))
                 .map(|character| character.wielded_items.clone())
                 .unwrap_or_default();
-            wielded.retain(|_, existing| existing != item);
+            if wielded
+                .get(off_hand)
+                .is_some_and(|existing| normalized_item_name(existing) == item)
+            {
+                wielded.remove(off_hand);
+                update_wielded_items(parser, character_name.clone(), wielded, &line);
+            }
+        }
+    } else if lower.starts_with("you sling ") && lower.contains(" onto your back") {
+        let item = line["you sling ".len()..]
+            .split_once(" across your shoulder")
+            .or_else(|| line["you sling ".len()..].split_once(" onto your back"))
+            .map(|(item, _)| normalized_item_name(item));
+        if let Some(item) = item {
+            let mut wielded = character_name
+                .as_ref()
+                .and_then(|name| parser.characters.get(name))
+                .map(|character| character.wielded_items.clone())
+                .unwrap_or_default();
+            wielded.retain(|_, existing| normalized_item_name(existing) != item);
             update_wielded_items(parser, character_name.clone(), wielded, &line);
+        }
     }
 
     if let Some((health_current, health_max)) = line
@@ -1211,7 +2318,9 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
         }
     } else if lower.contains("forced into a defensive stance")
         || lower.contains("forced into defensive stance")
-        || (lower.contains("forced into") && lower.contains("defensive") && lower.contains("posture"))
+        || (lower.contains("forced into")
+            && lower.contains("defensive")
+            && lower.contains("posture"))
     {
         update_stance(parser, character_name.clone(), "defensive", &line, true);
     }
@@ -1336,7 +2445,8 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
         );
     }
 
-    if lower.contains("you are unwounded") {
+    let is_condition_response = parser.pending_capture.as_deref() == Some("condition");
+    if is_condition_response && lower.contains("you are unwounded") {
         update_condition(
             parser,
             character_name.clone(),
@@ -1345,9 +2455,10 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
             "unwounded",
             &line,
         );
-    } else if lower.contains("you are wounded")
-        || lower.contains("you are badly hurt")
-        || lower.contains("you are about to die")
+    } else if is_condition_response
+        && (lower.contains("you are wounded")
+            || lower.contains("you are badly hurt")
+            || lower.contains("you are about to die"))
     {
         update_condition(
             parser,
@@ -1437,35 +2548,32 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
         );
     }
 
-    if line.contains("[Success:") && line.contains("Roll:") {
-        let is_miss = lower.contains("miss");
-        if let Some(target) = infer_combat_target(&line) {
-            update_target(parser, character_name.clone(), &target, &line);
+    if !source_line.trim_start().starts_with("[Success:") {
+        if let Some((success, Some(roll))) = parse_success_result(&line) {
+            let is_miss = lower.contains(" but miss") || lower.contains(" but misses");
+            let target = infer_combat_target(&line);
+            if let Some(target) = target.as_deref() {
+                update_target(parser, character_name.clone(), target, &line);
+            }
+            push_parser_event(
+                parser,
+                if is_miss {
+                    "combat.attack.miss"
+                } else {
+                    "combat.attack.hit"
+                },
+                character_name.clone(),
+                &line,
+                "confirmed",
+                false,
+                serde_json::json!({
+                    "success": success,
+                    "roll": roll,
+                    "hit": !is_miss,
+                    "target": target
+                }),
+            );
         }
-        push_parser_event(
-            parser,
-            if is_miss {
-                "combat.attack.miss"
-            } else {
-                "combat.attack.hit"
-            },
-            character_name.clone(),
-            &line,
-            "confirmed",
-            false,
-            serde_json::json!({ "raw_result": line }),
-        );
-    }
-    if lower.contains("suffers a ") || lower.contains("suffers an ") {
-        push_parser_event(
-            parser,
-            "combat.damage",
-            character_name,
-            &line,
-            "confirmed",
-            false,
-            serde_json::json!({ "raw_result": line }),
-        );
     }
 }
 
@@ -1479,9 +2587,15 @@ fn infer_combat_target(line: &str) -> Option<String> {
     }
     let lower = action.to_lowercase();
     let (start, delimiters) = if let Some(start) = lower.find(" into ") {
-        (start + 6, [" with ", " before ", " but ", "!", ".", ","].as_slice())
+        (
+            start + 6,
+            [" with ", " before ", " but ", "!", ".", ","].as_slice(),
+        )
     } else if let Some(start) = lower.find(" at ") {
-        (start + 4, [" with ", " before ", " but ", "!", ".", ","].as_slice())
+        (
+            start + 4,
+            [" with ", " before ", " but ", "!", ".", ","].as_slice(),
+        )
     } else {
         return None;
     };
@@ -1682,7 +2796,9 @@ fn update_condition(
                 "wound_condition" => character.wound_condition = Some(value.to_string()),
                 "satiation_condition" => character.satiation_condition = Some(value.to_string()),
                 "hydration_condition" => character.hydration_condition = Some(value.to_string()),
-                "encumbrance_condition" => character.encumbrance_condition = Some(value.to_string()),
+                "encumbrance_condition" => {
+                    character.encumbrance_condition = Some(value.to_string())
+                }
                 "combat_condition" => character.combat_condition = Some(value.to_string()),
                 _ => {}
             }
@@ -1704,11 +2820,24 @@ fn update_condition(
 }
 
 fn parse_incoming_text(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>, text: &str) {
-    let (events, mut snapshot) = match parser_state.lock() {
+    let (events, action_updates, mut snapshot, learned_offensive_color) = match parser_state.lock()
+    {
         Ok(mut parser) => {
+            let previous_offensive_color = parser.offensive_color.clone();
             process_input_chunk(&mut parser, text);
             let events = std::mem::take(&mut parser.unemitted_events);
-            (events, parser_snapshot(&parser))
+            let action_updates = latest_action_updates(std::mem::take(&mut parser.action_updates));
+            let learned_offensive_color = previous_offensive_color
+                .is_none()
+                .then(|| parser.offensive_color.clone())
+                .flatten()
+                .filter(|color| is_valid_font_color(color));
+            (
+                events,
+                action_updates,
+                parser_snapshot(&parser),
+                learned_offensive_color,
+            )
         }
         Err(_) => {
             let _ = app.emit("parser-error", "Could not lock parser state.");
@@ -1716,6 +2845,18 @@ fn parse_incoming_text(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>, 
         }
     };
     snapshot.events.clear();
+    if let Some(color) = learned_offensive_color {
+        if let Err(error) = persist_offensive_color(app, &color) {
+            eprintln!("Could not save offensive action color: {}", error);
+            let _ = app.emit("parser-error", error);
+        }
+    }
+    for record in action_updates {
+        if let Err(error) = write_action_record(app, record) {
+            eprintln!("Action history write failed: {}", error);
+            let _ = app.emit("action-history-error", error);
+        }
+    }
     for event in events.into_iter().rev() {
         audit_event(
             app,
@@ -1727,7 +2868,6 @@ fn parse_incoming_text(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>, 
                 "character": event.character,
                 "confidence": event.confidence,
                 "correction": event.correction,
-                "message": event.message,
                 "data": event.data
             }),
         );
@@ -1769,7 +2909,10 @@ fn set_parser_capture(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>, c
             parser_snapshot(&parser)
         }
         Err(_) => {
-            let _ = app.emit("parser-error", "Could not lock parser state to track command output.");
+            let _ = app.emit(
+                "parser-error",
+                "Could not lock parser state to track command output.",
+            );
             audit_event(
                 app,
                 "parser.error",
@@ -1818,30 +2961,56 @@ fn record_command_send(
 }
 
 fn log_screen(text: &str) {
-    let settings = logging_settings().lock().map(|value| value.clone()).unwrap_or_else(|_| default_logging_settings());
-    if !settings.screen_enabled { return; }
+    let settings = logging_settings()
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_else(|_| default_logging_settings());
+    if !settings.screen_enabled {
+        return;
+    }
     let directory = std::path::PathBuf::from(&settings.screen_folder);
-    if fs::create_dir_all(&directory).is_err() { return; }
-    let path = SCREEN_LOG_PATH.get_or_init(|| directory.join(format!("Iridine_ScreenLog_{}.log", Local::now().format("%Y-%m-%d_%H-%M-%S"))));
+    if fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    let path = SCREEN_LOG_PATH.get_or_init(|| {
+        directory.join(format!(
+            "Iridine_ScreenLog_{}.log",
+            Local::now().format("%Y-%m-%d_%H-%M-%S")
+        ))
+    });
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        if settings.screen_timestamps { let _ = writeln!(file, "[{}] {}", Local::now().format("%Y-%m-%d %H:%M:%S"), text); }
-        else { let _ = writeln!(file, "{}", text); }
+        if settings.screen_timestamps {
+            let _ = writeln!(
+                file,
+                "[{}] {}",
+                Local::now().format("%Y-%m-%d %H:%M:%S"),
+                text
+            );
+        } else {
+            let _ = writeln!(file, "{}", text);
+        }
     }
 }
 
 #[tauri::command]
 fn save_logging_settings(settings: LoggingSettings) -> Result<(), String> {
     let directory = log_directory();
-    fs::create_dir_all(&directory).map_err(|error| format!("Could not create log settings folder: {}", error))?;
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("Could not create log settings folder: {}", error))?;
     let json = serde_json::to_string_pretty(&settings).map_err(|error| error.to_string())?;
     fs::write(directory.join("logging-settings.json"), json).map_err(|error| error.to_string())?;
-    *logging_settings().lock().map_err(|_| "Could not update logging settings.".to_string())? = settings;
+    *logging_settings()
+        .lock()
+        .map_err(|_| "Could not update logging settings.".to_string())? = settings;
     Ok(())
 }
 
 #[tauri::command]
 fn get_logging_settings() -> LoggingSettings {
-    logging_settings().lock().map(|value| value.clone()).unwrap_or_else(|_| default_logging_settings())
+    logging_settings()
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_else(|_| default_logging_settings())
 }
 
 #[tauri::command]
@@ -2145,9 +3314,7 @@ fn send_command(
         Some(stream) => stream,
         None => {
             let error = "Not connected to the game server.";
-            if phase != LoginPhase::WaitingForUsername
-                && phase != LoginPhase::WaitingForPassword
-            {
+            if phase != LoginPhase::WaitingForUsername && phase != LoginPhase::WaitingForPassword {
                 let timestamp_ms = Local::now().timestamp_millis();
                 let command_id = next_command_id(timestamp_ms);
                 audit_event(
@@ -2197,9 +3364,9 @@ fn send_command(
                     .lock()
                     .map_err(|_| "Could not lock username.".to_string())?;
 
-                username_guard
-                    .clone()
-                    .ok_or_else(|| "Username missing. Please reconnect and try again.".to_string())?
+                username_guard.clone().ok_or_else(|| {
+                    "Username missing. Please reconnect and try again.".to_string()
+                })?
             };
 
             let auth_key = match request_auth_key(&username, command.trim()) {
@@ -2282,6 +3449,20 @@ fn send_command(
                     return Err(error);
                 }
             };
+            if let Err(error) = begin_action_command(&state.parser, &command_id, command.trim()) {
+                eprintln!("Could not track sent action: {}", error);
+                let _ = app.emit("action-history-error", error.clone());
+                audit_event(
+                    &app,
+                    "action.history.error",
+                    "parser",
+                    "Could not start action record",
+                    Some(command_id.clone()),
+                    serde_json::json!({ "command": command.trim(), "error": error }),
+                );
+            } else {
+                flush_action_updates(&app, &state.parser);
+            }
 
             Ok(CommandResult {
                 text: String::new(),
@@ -2303,6 +3484,30 @@ pub fn run() {
             username: Arc::new(Mutex::new(None)),
             parser: Arc::new(Mutex::new(ParserState::default())),
         })
+        .setup(|app| {
+            let path = offensive_color_path(app.handle()).map_err(std::io::Error::other)?;
+            match fs::read_to_string(path) {
+                Ok(color) => {
+                    let color = color.trim().to_ascii_lowercase();
+                    if is_valid_font_color(&color) {
+                        if let Ok(mut parser) = app.state::<ClientState>().parser.lock() {
+                            parser.offensive_color = Some(color);
+                        } else {
+                            eprintln!(
+                                "Could not lock parser state to load offensive action color."
+                            );
+                        }
+                    } else {
+                        eprintln!("Stored offensive action color is invalid.");
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => {
+                    eprintln!("Could not load offensive action color: {}", error);
+                }
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             connect_to_game,
             get_connection_status,
@@ -2312,6 +3517,7 @@ pub fn run() {
             append_screen_log,
             get_raw_history,
             get_audit_history,
+            get_action_history,
             get_parser_snapshot,
             ask_local_ai,
             ensure_local_ai,
@@ -2329,6 +3535,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn error_history_accepts_only_error_and_failure_events() {
+        assert!(is_error_audit_event("connection.failed"));
+        assert!(is_error_audit_event("command.failed"));
+        assert!(is_error_audit_event("parser.error"));
+        assert!(is_error_audit_event("action.history.error"));
+        assert!(!is_error_audit_event("command.sent"));
+        assert!(!is_error_audit_event("combat.attack.hit"));
+        assert!(!is_error_audit_event("character.health.changed"));
+    }
+
+    #[test]
     fn parses_stats_into_per_character_state() {
         let mut parser = ParserState::default();
         process_input_chunk(
@@ -2341,7 +3558,10 @@ mod tests {
         assert_eq!(character.health_max, Some(200));
         assert_eq!(character.fatigue_percent, Some(27));
         assert_eq!(character.position.as_deref(), Some("standing"));
-        assert_eq!(parser.active_character.as_deref(), Some("Launrentinus Aelius"));
+        assert_eq!(
+            parser.active_character.as_deref(),
+            Some("Launrentinus Aelius")
+        );
 
         process_input_chunk(
             &mut parser,
@@ -2349,11 +3569,19 @@ mod tests {
         );
         assert_eq!(parser.characters.len(), 2);
         assert_eq!(
-            parser.characters.get("Launrentinus Aelius").unwrap().health_current,
+            parser
+                .characters
+                .get("Launrentinus Aelius")
+                .unwrap()
+                .health_current,
             Some(200)
         );
         assert_eq!(
-            parser.characters.get("Another Character").unwrap().health_current,
+            parser
+                .characters
+                .get("Another Character")
+                .unwrap()
+                .health_current,
             Some(80)
         );
     }
@@ -2361,7 +3589,10 @@ mod tests {
     #[test]
     fn buffers_fragmented_lines_and_parses_events() {
         let mut parser = ParserState::default();
-        process_input_chunk(&mut parser, "Character Sheet for Launrentinus\r\nName: Launrentinus ");
+        process_input_chunk(
+            &mut parser,
+            "Character Sheet for Launrentinus\r\nName: Launrentinus ",
+        );
         assert_eq!(parser.active_character, None);
         process_input_chunk(
             &mut parser,
@@ -2374,10 +3605,30 @@ mod tests {
 
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
         assert_eq!(character.busy, Some(false));
-        assert!(parser.events.iter().any(|event| event.event_type == "character.busy.started"));
-        assert!(parser.events.iter().any(|event| event.event_type == "character.busy.ended"));
-        assert!(parser.events.iter().any(|event| event.event_type == "trait.cunning_opportunist"));
-        assert!(parser.events.iter().any(|event| event.event_type == "combat.damage"));
+        assert!(
+            parser
+                .events
+                .iter()
+                .any(|event| event.event_type == "character.busy.started")
+        );
+        assert!(
+            parser
+                .events
+                .iter()
+                .any(|event| event.event_type == "character.busy.ended")
+        );
+        assert!(
+            parser
+                .events
+                .iter()
+                .any(|event| event.event_type == "trait.cunning_opportunist")
+        );
+        assert!(
+            parser
+                .events
+                .iter()
+                .all(|event| event.event_type != "combat.damage")
+        );
     }
 
     #[test]
@@ -2385,7 +3636,7 @@ mod tests {
         let mut parser = ParserState::default();
         process_input_chunk(
             &mut parser,
-            "Character Sheet for Launrentinus\nName: Launrentinus Aelius\nCurrent combat posture: normal\nYou have been forced into a defensive combat posture.\n[Success: 5, Roll: 56] You swing at the rat but miss.\n",
+            "Character Sheet for Launrentinus\nName: Launrentinus Aelius\nCurrent combat posture: normal\nYou have been forced into a defensive combat posture.\n<font color=\"red\">[Success: 5, Roll: 56] You swing at the rat but miss.</font>\n",
         );
 
         assert_eq!(
@@ -2397,10 +3648,17 @@ mod tests {
                 .as_deref(),
             Some("defensive")
         );
-        assert!(parser.events.iter().any(|event| {
-            event.event_type == "character.stance.changed" && event.correction
-        }));
-        assert!(parser.events.iter().any(|event| event.event_type == "combat.attack.miss"));
+        assert!(
+            parser.events.iter().any(|event| {
+                event.event_type == "character.stance.changed" && event.correction
+            })
+        );
+        assert!(
+            parser
+                .events
+                .iter()
+                .any(|event| event.event_type == "combat.attack.miss")
+        );
         assert_eq!(
             parser
                 .characters
@@ -2424,8 +3682,18 @@ mod tests {
         );
 
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
-        assert!(character.stats_response.iter().any(|line| line.starts_with("Name:")));
-        assert!(character.stats_response.iter().any(|line| line.starts_with("Health Points:")));
+        assert!(
+            character
+                .stats_response
+                .iter()
+                .any(|line| line.starts_with("Name:"))
+        );
+        assert!(
+            character
+                .stats_response
+                .iter()
+                .any(|line| line.starts_with("Health Points:"))
+        );
         assert_eq!(parser.pending_capture, None);
         assert_eq!(character.health_current, Some(200));
     }
@@ -2444,8 +3712,18 @@ mod tests {
             .unwrap();
         assert_eq!(character.busy, Some(false));
         assert_eq!(character.state_confidence["identity"], "inferred");
-        assert!(parser.events.iter().any(|event| event.event_type == "character.busy.started"));
-        assert!(parser.events.iter().any(|event| event.event_type == "character.busy.ended"));
+        assert!(
+            parser
+                .events
+                .iter()
+                .any(|event| event.event_type == "character.busy.started")
+        );
+        assert!(
+            parser
+                .events
+                .iter()
+                .any(|event| event.event_type == "character.busy.ended")
+        );
     }
 
     #[test]
@@ -2453,14 +3731,18 @@ mod tests {
         let mut parser = ParserState::default();
         process_input_chunk(
             &mut parser,
-            "[Success: 5, Roll: 56] You pivot through a rotation, chopping into a gaunt grey rat but miss.\r",
+            "<font color=\"red\">[Success: 5, Roll: 56] You pivot through a rotation, chopping into a gaunt grey rat but miss.</font>\r",
         );
         process_input_chunk(
             &mut parser,
             "Name: Launrentinus Aelius                    Homeland: Altene\rHealth Points: 200/200   Fatigue: 27%\r",
         );
 
-        assert!(!parser.characters.contains_key("Current character (unidentified)"));
+        assert!(
+            !parser
+                .characters
+                .contains_key("Current character (unidentified)")
+        );
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
         assert_eq!(character.target.as_deref(), Some("gaunt grey rat"));
         assert_eq!(character.health_current, Some(200));
@@ -2494,11 +3776,14 @@ mod tests {
     }
 
     #[test]
-    fn parses_condition_messages_that_change_without_a_command() {
-        let mut parser = ParserState::default();
+    fn parses_condition_response_for_character_wounds_and_other_conditions() {
+        let mut parser = ParserState {
+            pending_capture: Some("condition".to_string()),
+            ..ParserState::default()
+        };
         process_input_chunk(
             &mut parser,
-            "Name: Launrentinus Aelius\rYou have assumed a berserk combat posture.\rYou are fighting with everything you have.\rYou are passive.\rYou are unwounded.\rYou feel well-rested.\rYou feel well-fed.\rYou feel extremely hydrated.\rYou are bearing a moderate load.\r",
+            "cond\rName: Launrentinus Aelius\rYou have assumed a berserk combat posture.\rYou are fighting with everything you have.\rYou are passive.\rYou are unwounded.\rYou feel well-rested.\rYou feel well-fed.\rYou feel extremely hydrated.\rYou are bearing a moderate load.\r",
         );
         {
             let character = parser.characters.get("Launrentinus Aelius").unwrap();
@@ -2516,7 +3801,10 @@ mod tests {
                 Some("moderate load")
             );
         }
-        process_input_chunk(&mut parser, "You feel thirsty.\rYou are bearing a heavy load.\r");
+        process_input_chunk(
+            &mut parser,
+            "You feel thirsty.\rYou are bearing a heavy load.\r",
+        );
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
         assert_eq!(
             character.hydration_condition.as_deref(),
@@ -2529,23 +3817,39 @@ mod tests {
     }
 
     #[test]
+    fn ignores_room_damage_for_character_wound_tracking() {
+        let mut parser = ParserState::default();
+        process_input_chunk(
+            &mut parser,
+            "Name: Launrentinus Aelius\rA nearby archer suffers a deep puncture to his chest.\rYou suffer a severe cut to your arm.\r",
+        );
+
+        let character = parser.characters.get("Launrentinus Aelius").unwrap();
+        assert_eq!(character.wound_condition, None);
+        assert!(
+            !parser
+                .events
+                .iter()
+                .any(|event| event.event_type == "combat.damage")
+        );
+    }
+
+    #[test]
     fn parses_stats_load_and_paired_attribute_columns() {
         let mut parser = ParserState::default();
         process_input_chunk(
             &mut parser,
-            "Name: Launrentinus Aelius                    Homeland: Altene\rLoad: 119 lbs.\rAttributes:\rAgility:    outstanding                Appearance: slightly below average\rCharisma:   average                    Dexterity:  exceptional\rEmpathy:    remarkable                 Endurance:  outstanding\rJudgement:  fairly good                Memory:     very good\rPerception: outstanding                Reasoning:  outstanding\rSpeed:      exceptional                Strength:   incredible\rWillpower:  exceptional\r",
+            "Name: Launrentinus Aelius                    Homeland: Altene\rHanded: Left\rLoad: 119 lbs.\rAttributes:\rAgility:    outstanding                Appearance: slightly below average\rCharisma:   average                    Dexterity:  exceptional\rEmpathy:    remarkable                 Endurance:  outstanding\rJudgement:  fairly good                Memory:     very good\rPerception: outstanding                Reasoning:  outstanding\rSpeed:      exceptional                Strength:   incredible\rWillpower:  exceptional\r",
         );
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
         assert_eq!(character.load_lbs, Some(119));
+        assert_eq!(character.handed.as_deref(), Some("left"));
         assert_eq!(character.attributes.len(), 13);
         assert_eq!(character.attributes["Agility"], "outstanding");
         assert_eq!(character.attributes["Appearance"], "slightly below average");
         assert_eq!(character.attributes["Dexterity"], "exceptional");
         assert_eq!(character.attributes["Willpower"], "exceptional");
-        assert_eq!(
-            character.state_confidence["attributes"],
-            "confirmed"
-        );
+        assert_eq!(character.state_confidence["attributes"], "confirmed");
     }
 
     #[test]
@@ -2582,6 +3886,370 @@ mod tests {
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
         assert_eq!(character.load_lbs, Some(118));
         assert_eq!(character.weight_response.len(), 2);
+    }
+
+    #[test]
+    fn tracks_two_handed_weapons_and_offhand_release_by_handedness() {
+        let character_name = "Launrentinus Aelius";
+        let mut parser = ParserState {
+            active_character: Some(character_name.to_string()),
+            ..ParserState::default()
+        };
+        parser.characters.insert(
+            character_name.to_string(),
+            CharacterState {
+                name: character_name.to_string(),
+                handed: Some("left".to_string()),
+                ..CharacterState::default()
+            },
+        );
+        let bow = "a finely crafted oak bow bearing finely carved white wolf leg bone nocks";
+        process_input_chunk(
+            &mut parser,
+            &format!("You wield {bow} in both hands.\rYou release {bow} with your off hand.\r"),
+        );
+        let character = parser.characters.get(character_name).unwrap();
+        assert_eq!(
+            character.wielded_items.get("left").map(String::as_str),
+            Some(bow)
+        );
+        assert!(!character.wielded_items.contains_key("right"));
+        process_input_chunk(
+            &mut parser,
+            &format!("You sling {bow} across your shoulder and onto your back.\r"),
+        );
+        assert!(
+            parser
+                .characters
+                .get(character_name)
+                .unwrap()
+                .wielded_items
+                .is_empty()
+        );
+
+        process_input_chunk(
+            &mut parser,
+            &format!(
+                "You wield a boison axe in your left hand.\rYou grab onto a boison axe with your right hand.\rYou stop wielding a boison axe.\r"
+            ),
+        );
+        let character = parser.characters.get(character_name).unwrap();
+        assert!(!character.wielded_items.contains_key("left"));
+        assert!(!character.wielded_items.contains_key("right"));
+
+        process_input_chunk(
+            &mut parser,
+            &format!(
+                "You wield {bow} in both hands.\rYou put {bow} in your pale green leather backpack.\r"
+            ),
+        );
+        assert!(
+            parser
+                .characters
+                .get(character_name)
+                .unwrap()
+                .wielded_items
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn assigns_taken_items_to_primary_or_free_offhand() {
+        let character_name = "Launrentinus Aelius";
+        let mut parser = ParserState {
+            active_character: Some(character_name.to_string()),
+            ..ParserState::default()
+        };
+        parser.characters.insert(
+            character_name.to_string(),
+            CharacterState {
+                name: character_name.to_string(),
+                handed: Some("left".to_string()),
+                wielded_items: BTreeMap::from([(
+                    "left".to_string(),
+                    "a finely crafted oak bow".to_string(),
+                )]),
+                ..CharacterState::default()
+            },
+        );
+
+        process_input_chunk(
+            &mut parser,
+            "You take an iron round shield from a pale green leather backpack.\r",
+        );
+        let character = parser.characters.get(character_name).unwrap();
+        assert_eq!(
+            character.held_items.get("right").map(String::as_str),
+            Some("an iron round shield")
+        );
+        assert!(!character.held_items.contains_key("left"));
+
+        process_input_chunk(
+            &mut parser,
+            "You stop wielding a finely crafted oak bow.\rYou are holding nothing in your left hand and nothing in your right hand.\rYou get a keyring from a table.\r",
+        );
+        let character = parser.characters.get(character_name).unwrap();
+        assert_eq!(
+            character.held_items.get("left").map(String::as_str),
+            Some("a keyring")
+        );
+        assert_eq!(
+            character.held_items.get("right").map(String::as_str),
+            Some("nothing")
+        );
+    }
+
+    #[test]
+    fn records_dual_axes_action_outcome_and_busy_duration() {
+        let character_name = "Launrentinus Aelius";
+        let parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some(character_name.to_string()),
+            ..ParserState::default()
+        }));
+        parser.lock().unwrap().characters.insert(
+            character_name.to_string(),
+            CharacterState {
+                name: character_name.to_string(),
+                health_current: Some(188),
+                health_max: Some(200),
+                health_percent: Some(94),
+                fatigue_percent: Some(61),
+                stance: Some("normal".to_string()),
+                ..CharacterState::default()
+            },
+        );
+        begin_action_command(&parser, "command_test_1", "harrow dummy").unwrap();
+        {
+            let mut parser = parser.lock().unwrap();
+            process_input_chunk(
+                &mut parser,
+                "<font color=\"red\">[Success: 72, Roll: 41] You deliver a rapid, alternating sequence of heavy chops with your paired axes into a dummy! It suffers a severe cut to its torso. It suffers a bruise to its arm.</font>\rYou exploit a gap in its defenses, striking again!\rYou will be busy for one more second.\rYou are no longer busy.\r",
+            );
+        }
+
+        let parser = parser.lock().unwrap();
+        let action = parser.action_updates.last().unwrap();
+        assert_eq!(action.action_name, "Dual Axes Harrowing");
+        assert_eq!(action.action_type, "dual_axes.harrowing");
+        assert_eq!(action.target.as_deref(), Some("dummy"));
+        assert_eq!(action.outcome.success, Some(72));
+        assert_eq!(action.outcome.roll, Some(41));
+        assert_eq!(action.outcome.hit, Some(true));
+        assert!(action.outcome.triggered_co);
+        assert!(action.busy_started_at_ms.is_some());
+        assert!(action.busy_ended_at_ms.is_some());
+        assert_eq!(
+            action.busy_duration_ms,
+            Some(action.busy_ended_at_ms.unwrap() - action.busy_started_at_ms.unwrap())
+        );
+        assert_eq!(action.status, "completed");
+        assert!(
+            action
+                .events
+                .iter()
+                .any(|event| event == "combat.attack.hit")
+        );
+        assert!(
+            action
+                .events
+                .iter()
+                .any(|event| event == "character.busy.ended")
+        );
+        assert_eq!(action.state_before["health"], 94);
+        assert!(action.state_after.is_some());
+        let serialized = serde_json::to_value(action).unwrap();
+        assert_eq!(serialized["actionType"], "dual_axes.harrowing");
+        assert_eq!(serialized["outcome"]["triggeredCo"], true);
+        assert_eq!(
+            serialized["busyDurationMs"],
+            action.busy_duration_ms.unwrap()
+        );
+        assert!(serialized.get("message").is_none());
+    }
+
+    #[test]
+    fn records_offensive_attack_damage_location_and_wielded_items() {
+        let character_name = "Launrentinus Aelius";
+        let parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some(character_name.to_string()),
+            ..ParserState::default()
+        }));
+        parser.lock().unwrap().characters.insert(
+            character_name.to_string(),
+            CharacterState {
+                name: character_name.to_string(),
+                wielded_items: BTreeMap::from([("left".to_string(), "a boison axe".to_string())]),
+                ..CharacterState::default()
+            },
+        );
+
+        begin_action_command(&parser, "command_attack_details", "swing dummy").unwrap();
+        let attack = "</font><font color=\"#00CD20\">[Success: 5, Roll: 43] You swing your boison axe in a wide arc, aiming for a soldier in dark green armor's flank! He suffers a deep puncture to his right thigh. He suffers an abrasion to his left arm.</font>";
+        process_input_chunk(&mut parser.lock().unwrap(), &format!("{attack}\r"));
+
+        let parser = parser.lock().unwrap();
+        let action = parser.action_updates.last().unwrap();
+        assert_eq!(action.outcome.success, Some(5));
+        assert_eq!(
+            action.outcome.attack.as_deref(),
+            Some(
+                "[Success: 5, Roll: 43] You swing your boison axe in a wide arc, aiming for a soldier in dark green armor's flank! He suffers a deep puncture to his right thigh. He suffers an abrasion to his left arm."
+            )
+        );
+        assert_eq!(action.outcome.damage.len(), 2);
+        assert_eq!(action.outcome.damage[0].damage, "deep puncture");
+        assert_eq!(
+            action.outcome.damage[0].location.as_deref(),
+            Some("right thigh")
+        );
+        assert_eq!(action.outcome.damage[1].damage, "abrasion");
+        assert_eq!(
+            action.outcome.damage[1].location.as_deref(),
+            Some("left arm")
+        );
+        let absorbed = parse_damage_outcomes("The impact is absorbed by your armor.");
+        assert_eq!(absorbed.len(), 1);
+        assert_eq!(absorbed[0].damage, "The impact is absorbed by your armor");
+        assert_eq!(absorbed[0].location, None);
+        assert_eq!(action.state_before["wieldedItems"]["left"], "a boison axe");
+        assert!(action.state_before.get("busy").is_none());
+        assert_eq!(parser.offensive_color.as_deref(), Some("#00cd20"));
+    }
+
+    #[test]
+    fn records_defensive_actions_against_the_active_character() {
+        let character_name = "Launrentinus Aelius";
+        let mut parser = ParserState {
+            active_character: Some(character_name.to_string()),
+            offensive_color: Some("#00cd20".to_string()),
+            ..ParserState::default()
+        };
+        parser.characters.insert(
+            character_name.to_string(),
+            CharacterState {
+                name: character_name.to_string(),
+                ..CharacterState::default()
+            },
+        );
+        let attack = "<font color=\"#FFD700\">[Success: 95, roll: 36] A lean man tries to head butt you, but fails. You duck, allowing a lean man's attack to pass over your head.</font>";
+        process_input_chunk(&mut parser, &format!("{attack}\r"));
+
+        let action = parser.action_updates.last().unwrap();
+        assert_eq!(action.action_type, "combat.defense");
+        assert_eq!(action.action_name, "Defensive Action");
+        assert_eq!(action.target.as_deref(), Some(character_name));
+        assert_eq!(action.outcome.success, Some(95));
+        assert_eq!(action.outcome.roll, Some(36));
+        assert_eq!(action.outcome.hit, Some(false));
+        assert!(
+            action
+                .outcome
+                .attack
+                .as_deref()
+                .unwrap()
+                .contains("A lean man")
+        );
+    }
+
+    #[test]
+    fn classifies_dual_axes_actions_from_wiki_command_and_output_patterns() {
+        assert_eq!(
+            dual_axes_action("harrow dummy"),
+            Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
+        );
+        assert_eq!(
+            classify_action_output(
+                "[Success: 5, Roll: 17] You pivot smoothly on your heels, driving a rotating chop into a rat!"
+            ),
+            Some(("Dual Axes Rotating Chop", "dual_axes.rotating_chop"))
+        );
+        assert_eq!(
+            classify_action_output(
+                "[Success: 5, Roll: 63] You deliver a rapid, alternating sequence of heavy chops with your paired axes."
+            ),
+            Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
+        );
+    }
+
+    #[test]
+    fn associates_unclassified_busy_action_with_attack_result() {
+        let parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some("Launrentinus Aelius".to_string()),
+            ..ParserState::default()
+        }));
+        begin_action_command(&parser, "command_test_2", "macro_target").unwrap();
+        {
+            let mut parser = parser.lock().unwrap();
+            process_input_chunk(
+                &mut parser,
+                "You will be busy for one more second.\r<font color=\"#00CD20\">[Success: 8, Roll: 41] You swing at a misshapen rat, but miss.</font>\rYou are no longer busy.\r",
+            );
+        }
+        let parser = parser.lock().unwrap();
+        let action = parser.action_updates.last().unwrap();
+        assert_eq!(action.action_type, "combat.unclassified");
+        assert_eq!(action.command, "macro_target");
+        assert_eq!(action.outcome.hit, Some(false));
+        assert!(action.busy_duration_ms.is_some());
+        assert_eq!(action.status, "completed");
+    }
+
+    #[test]
+    fn detects_combat_by_learned_color_and_noncombat_by_untagged_result() {
+        assert!(is_combat_action_type("combat.unclassified"));
+        assert!(is_combat_action_type("dual_axes.harrowing"));
+        assert!(!is_combat_action_type("noncombat.unclassified"));
+        assert!(is_noncombat_action_type("noncombat.unclassified"));
+
+        let combat_parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some("Launrentinus Aelius".to_string()),
+            ..ParserState::default()
+        }));
+        begin_action_command(&combat_parser, "command_attack", "sweep rat").unwrap();
+        {
+            let mut parser = combat_parser.lock().unwrap();
+            process_input_chunk(
+                &mut parser,
+                "<font color=\"#00CD20\">[Success: 22, Roll: 48] You sweep into a rat.</font>\r",
+            );
+            assert_eq!(parser.offensive_color.as_deref(), Some("#00cd20"));
+            assert_eq!(
+                parser.active_action.as_ref().unwrap().action_type,
+                "combat.unclassified"
+            );
+            parser.active_action = None;
+            parser.pending_command = None;
+            parser.action_updates.clear();
+            parser.offensive_color = Some("#00cd20".to_string());
+            parser.pending_command = Some(PendingCommand {
+                command_id: "command_defense".to_string(),
+                command: "parry".to_string(),
+                character: parser.active_character.clone(),
+                sent_at_ms: Local::now().timestamp_millis(),
+                state_before: serde_json::json!({}),
+            });
+            process_input_chunk(
+                &mut parser,
+                "<font color=\"#FFD700\">[Success: 72, Roll: 43] The rat strikes at you.</font>\r",
+            );
+            assert!(parser.action_updates.is_empty());
+            assert!(parser.active_action.is_none());
+        }
+
+        let noncombat_parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some("Launrentinus Aelius".to_string()),
+            ..ParserState::default()
+        }));
+        begin_action_command(&noncombat_parser, "command_skill", "cook stew").unwrap();
+        {
+            let mut parser = noncombat_parser.lock().unwrap();
+            process_input_chunk(&mut parser, "[Success: 67, Roll: 31] You prepare a stew.\r");
+            let action = parser.action_updates.last().unwrap();
+            assert_eq!(action.action_type, "noncombat.unclassified");
+            assert_eq!(action.outcome.success, Some(67));
+            assert_eq!(action.outcome.roll, Some(31));
+            assert_eq!(action.outcome.hit, None);
+        }
     }
 
     #[test]
@@ -2643,8 +4311,7 @@ mod tests {
         assert_eq!(character.lighting.as_deref(), Some("47"));
         assert_eq!(character.state_confidence["lighting"], "confirmed");
         assert!(parser.events.iter().any(|event| {
-            event.event_type == "character.lighting.changed"
-                && event.data["value"] == "47"
+            event.event_type == "character.lighting.changed" && event.data["value"] == "47"
         }));
     }
 
@@ -2660,9 +4327,19 @@ mod tests {
         assert_eq!(character.lighting.as_deref(), Some("47"));
         assert_eq!(character.health_percent, Some(92));
         assert_eq!(character.room, None);
-        assert_eq!(character.state_confidence.get("lighting").map(String::as_str), Some("confirmed"));
         assert_eq!(
-            parser.events.iter().filter(|event| event.event_type == "character.lighting.changed").count(),
+            character
+                .state_confidence
+                .get("lighting")
+                .map(String::as_str),
+            Some("confirmed")
+        );
+        assert_eq!(
+            parser
+                .events
+                .iter()
+                .filter(|event| event.event_type == "character.lighting.changed")
+                .count(),
             1
         );
 
@@ -2670,7 +4347,11 @@ mod tests {
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
         assert_eq!(character.lighting.as_deref(), Some("48"));
         assert_eq!(
-            parser.events.iter().filter(|event| event.event_type == "character.lighting.changed").count(),
+            parser
+                .events
+                .iter()
+                .filter(|event| event.event_type == "character.lighting.changed")
+                .count(),
             2
         );
     }
@@ -2678,7 +4359,10 @@ mod tests {
     #[test]
     fn parses_skoot_nine_numeric_delimiters_without_clamping() {
         for line in ["SKOOT 9 50", "SKOOT 9,50", "SKOOT 9:50", "SKOOT 9=50"] {
-            assert_eq!(parse_skoot_metric(line), Some(("lighting", "50".to_string())));
+            assert_eq!(
+                parse_skoot_metric(line),
+                Some(("lighting", "50".to_string()))
+            );
         }
     }
 }

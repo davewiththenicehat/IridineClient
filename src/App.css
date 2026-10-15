@@ -767,6 +767,44 @@ body {
   overflow-wrap: anywhere;
 }
 
+.history-tabs {
+  flex: 0 0 auto;
+}
+
+.action-record details {
+  margin-top: 8px;
+  color: #a9c2bb;
+}
+
+.action-record summary {
+  cursor: pointer;
+}
+
+.action-outcome {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.action-outcome span {
+  border: 1px solid #405052;
+  border-radius: 999px;
+  padding: 2px 7px;
+  color: #c5d5d1;
+  font-size: 10px;
+}
+
+.action-attack {
+  margin: 8px 0 4px;
+  color: #d4d4d4;
+}
+
+.action-damage {
+  color: #c5d5d1;
+  font-size: 12px;
+}
+
 .audit-empty,
 .audit-error {
   padding: 12px 0;

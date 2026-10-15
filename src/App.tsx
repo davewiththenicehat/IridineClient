@@ -50,6 +50,37 @@ type AuditEvent = {
   details: Record<string, unknown>;
 };
 
+type ActionRecord = {
+  id: string;
+  commandId: string;
+  character: string | null;
+  actionName: string;
+  actionType: string;
+  command: string;
+  target: string | null;
+  sentAtMs: number;
+  busyStartedAtMs: number | null;
+  busyEndedAtMs: number | null;
+  busyDurationMs: number | null;
+  outcome: {
+    success: number | null;
+    roll: number | null;
+    hit: boolean | null;
+    attack: string | null;
+    damage: { damage: string; location: string | null }[];
+    crit: boolean;
+    causedBleeding: boolean;
+    causedStun: boolean;
+    causedKnockdown: boolean;
+    triggeredCo: boolean;
+    brokeBone: boolean;
+  };
+  stateBefore: Record<string, unknown>;
+  stateAfter: Record<string, unknown> | null;
+  events: string[];
+  status: string;
+};
+
 type CharacterState = {
   name: string;
   health_current: number | null;
@@ -63,6 +94,7 @@ type CharacterState = {
   attributes: Record<string, string>;
   held_items: Record<string, string>;
   wielded_items: Record<string, string>;
+  handed: string | null;
   fatigue_condition: string | null;
   satiation_condition: string | null;
   hydration_condition: string | null;
@@ -534,6 +566,8 @@ function ClientApp() {
   const [showRawStream, setShowRawStream] = useState(false);
   const [showAuditHistory, setShowAuditHistory] = useState(false);
   const [auditEvents, setAuditEvents] = useState<AuditEvent[]>([]);
+  const [actionRecords, setActionRecords] = useState<ActionRecord[]>([]);
+  const [historyTab, setHistoryTab] = useState<"actions" | "audit">("actions");
   const [auditError, setAuditError] = useState<string | null>(null);
   const [logSettings, setLogSettings] = useState<"screen" | "raw" | null>(null);
   const [rawTimestamps, setRawTimestamps] = useState(() => localStorage.getItem("iridine.rawTimestamps") === "true");
@@ -640,6 +674,17 @@ function ClientApp() {
         return [...current, event.payload].slice(-2000);
       });
     });
+    const unlistenAction = listen<ActionRecord>("action-record", (event) => {
+      setActionRecords((current) => {
+        const records = new Map(current.map((record) => [record.id, record]));
+        records.set(event.payload.id, event.payload);
+        return [...records.values()].sort((a, b) => a.sentAtMs - b.sentAtMs).slice(-2000);
+      });
+    });
+    const unlistenActionError = listen<string>("action-history-error", (event) => {
+      setAuditError(`Action history error: ${event.payload}`);
+      setLines((currentLines) => [...currentLines, { kind: "error", text: `Action history error: ${event.payload}` }]);
+    });
     const unlistenAuditError = listen<string>("audit-error", (event) => {
       setAuditError(event.payload);
       setLines((currentLines) => [
@@ -653,6 +698,8 @@ function ClientApp() {
       unlisten?.();
       unlistenRaw.then((cleanup) => cleanup());
       unlistenAudit.then((cleanup) => cleanup());
+      unlistenAction.then((cleanup) => cleanup());
+      unlistenActionError.then((cleanup) => cleanup());
       unlistenAuditError.then((cleanup) => cleanup());
       setListenerReady(false);
     };
@@ -904,11 +951,19 @@ function ClientApp() {
     setShowAuditHistory(true);
     setAuditError(null);
     try {
-      const events = await invoke<AuditEvent[]>("get_audit_history");
+      const [events, records] = await Promise.all([
+        invoke<AuditEvent[]>("get_audit_history"),
+        invoke<ActionRecord[]>("get_action_history"),
+      ]);
       setAuditEvents((current) => {
         const byId = new Map(events.map((event) => [event.id, event]));
         for (const event of current) byId.set(event.id, event);
         return [...byId.values()].slice(-2000);
+      });
+      setActionRecords((current) => {
+        const byId = new Map(current.map((record) => [record.id, record]));
+        for (const record of records) byId.set(record.id, record);
+        return [...byId.values()].sort((a, b) => a.sentAtMs - b.sentAtMs).slice(-2000);
       });
     } catch (error) {
       setAuditError(String(error));
@@ -978,7 +1033,7 @@ function ClientApp() {
                     Parser / character state
                   </button>
                   <button type="button" className="dropdown-action" onClick={() => { void openAuditHistory(); setOpenMenu(null); }}>
-                    Audit / action history
+                    Errors / action history
                   </button>
                   <button type="button" className="dropdown-action" onClick={() => { setLogSettings("screen"); setOpenMenu(null); }}>
                     Screen Log
@@ -1084,28 +1139,75 @@ function ClientApp() {
       {showAuditHistory && (
         <section className="raw-window audit-window" aria-label="Audit and action history">
           <div className="raw-window-header">
-            <span>Audit / action history</span>
+            <span>Action / error history</span>
             <div className="raw-window-actions">
               <button type="button" onClick={() => void openAuditHistory()}>Refresh</button>
               <button type="button" onClick={() => setShowAuditHistory(false)}>Close</button>
             </div>
           </div>
           {auditError && <div className="audit-error">{auditError}</div>}
+          <nav className="parser-tabs history-tabs">
+            <button className={historyTab === "actions" ? "parser-tab-active" : ""} onClick={() => setHistoryTab("actions")}>Actions ({actionRecords.length})</button>
+            <button className={historyTab === "audit" ? "parser-tab-active" : ""} onClick={() => setHistoryTab("audit")}>Errors ({auditEvents.length})</button>
+          </nav>
           <div className="audit-content">
-            {auditEvents.length === 0 && <div className="audit-empty">No audit events recorded yet.</div>}
-            {auditEvents.map((event) => (
-              <article className="audit-event" key={event.id}>
-                <div className="audit-event-heading">
-                  <span className="audit-event-type">{event.event_type}</span>
-                  <span>{formatTimestamp(event.timestamp_ms)}</span>
-                </div>
-                <div className="audit-event-meta">
-                  {event.source} · {event.reason}
-                  {event.command_id && <> · {event.command_id}</>}
-                </div>
-                <pre>{JSON.stringify(event.details, null, 2)}</pre>
-              </article>
-            ))}
+            {historyTab === "actions" ? (
+              <>
+                {actionRecords.length === 0 && <div className="audit-empty">No action records yet. Matching combat and non-combat skill results are tracked.</div>}
+                {[...actionRecords].reverse().map((record) => (
+                  <article className="audit-event action-record" key={record.id}>
+                    <div className="audit-event-heading">
+                      <span className="audit-event-type">{record.actionName}</span>
+                      <span>{formatTimestamp(record.sentAtMs)}</span>
+                    </div>
+                    <div className="audit-event-meta">
+                      {record.character && <>{record.character} · </>}{record.actionType} · {record.command}
+                      {record.target && <> · Target: {record.target}</>}
+                      {" · "}{record.status}
+                      {record.busyDurationMs !== null && <> · Busy {record.busyDurationMs} ms</>}
+                    </div>
+                    <div className="action-outcome">
+                      <span>{record.outcome.hit === null ? "Outcome pending" : record.outcome.hit ? "Hit" : "Miss"}</span>
+                      {record.outcome.success !== null && <span>Success {record.outcome.success}</span>}
+                      {record.outcome.roll !== null && <span>Roll {record.outcome.roll}</span>}
+                      {record.outcome.crit && <span>Critical</span>}
+                      {record.outcome.causedBleeding && <span>Bleeding</span>}
+                      {record.outcome.causedStun && <span>Stun</span>}
+                      {record.outcome.causedKnockdown && <span>Knockdown</span>}
+                      {record.outcome.triggeredCo && <span>Cunning Opportunist</span>}
+                      {record.outcome.brokeBone && <span>Bone break</span>}
+                    </div>
+                    {record.outcome.attack && <p className="action-attack">{record.outcome.attack}</p>}
+                    {record.outcome.damage.map((damage, index) => (
+                      <div className="action-damage" key={`${record.id}-damage-${index}`}>
+                        {damage.damage}{damage.location && <> · {damage.location}</>}
+                      </div>
+                    ))}
+                    <details>
+                      <summary>Action details</summary>
+                      <pre>{JSON.stringify({ outcome: record.outcome, stateBefore: record.stateBefore, stateAfter: record.stateAfter, events: record.events, commandId: record.commandId, busyStartedAtMs: record.busyStartedAtMs, busyEndedAtMs: record.busyEndedAtMs }, null, 2)}</pre>
+                    </details>
+                  </article>
+                ))}
+              </>
+            ) : (
+              <>
+                {auditEvents.length === 0 && <div className="audit-empty">No errors recorded yet.</div>}
+                {auditEvents.map((event) => (
+                  <article className="audit-event" key={event.id}>
+                    <div className="audit-event-heading">
+                      <span className="audit-event-type">{event.event_type}</span>
+                      <span>{formatTimestamp(event.timestamp_ms)}</span>
+                    </div>
+                    <div className="audit-event-meta">
+                      {event.source} · {event.reason}
+                      {event.command_id && <> · {event.command_id}</>}
+                    </div>
+                    <pre>{JSON.stringify(event.details, null, 2)}</pre>
+                  </article>
+                ))}
+              </>
+            )}
           </div>
         </section>
       )}
