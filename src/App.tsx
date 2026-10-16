@@ -455,8 +455,8 @@ function AiModule({ lines, rawStream }: { lines: OutputLine[]; rawStream: RawStr
     }
   }
 
-  return <section className="module ai-module" aria-label="AI assistant">
-    <div className="module-header"><span>AI assistant</span><button type="button" className="module-status module-status-button" onClick={() => setShowAiInfo((value) => !value)}>LOCAL ▾</button></div>
+  return <section className="module ai-module" aria-label="Local Running AI">
+    <div className="module-header"><span>Local Running AI</span><button type="button" className="module-status module-status-button" onClick={() => setShowAiInfo((value) => !value)}>LOCAL ▾</button></div>
     {showAiInfo && <div className="ai-provider-detail">Ollama · qwen2.5:3b · runs on this computer</div>}
     <div className="ai-answer">{answer}</div>
     <form className="ai-form" onSubmit={(event) => { event.preventDefault(); void ask(); }}>
@@ -481,11 +481,69 @@ function AiModule({ lines, rawStream }: { lines: OutputLine[]; rawStream: RawStr
   </section>;
 }
 
-function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void; rooms: MapRoom[]; mapExits: MapExit[]; lines: OutputLine[]; rawStream: RawStreamEvent[] }) {
+function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCollapse }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void; rooms: MapRoom[]; mapExits: MapExit[]; lines: OutputLine[]; rawStream: RawStreamEvent[]; onCollapse?: () => void }) {
+  const [rightTab, setRightTab] = useState<"assistant" | "automation">("assistant");
+
   return (
     <aside className={`sidebar sidebar-${side}`}>
-      <div className="sidebar-label">{side === "left" ? "NAVIGATION" : "PANELS"}</div>
-      {side === "left" ? <><CompassModule exits={exits} onMove={onMove} /><MiniMap rooms={rooms} exits={mapExits} /></> : <AiModule lines={lines} rawStream={rawStream} />}
+      {side === "left" ? (
+        <>
+          <div className="sidebar-heading">
+            <button
+              type="button"
+              className="sidebar-collapse-button sidebar-collapse-left"
+              onClick={onCollapse}
+              aria-label="Collapse left sidebar"
+              title="Collapse sidebar"
+            >
+              «
+            </button>
+            <div className="sidebar-label">NAVIGATION</div>
+          </div>
+          <CompassModule exits={exits} onMove={onMove} />
+          <MiniMap rooms={rooms} exits={mapExits} />
+        </>
+      ) : (
+        <>
+          <div className="sidebar-tabs" role="tablist" aria-label="Sidebar panels">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightTab === "assistant"}
+              className={rightTab === "assistant" ? "sidebar-tab sidebar-tab-active" : "sidebar-tab"}
+              onClick={() => setRightTab("assistant")}
+            >
+              AI Assistant
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightTab === "automation"}
+              className={rightTab === "automation" ? "sidebar-tab sidebar-tab-active" : "sidebar-tab"}
+              onClick={() => setRightTab("automation")}
+            >
+              Automation
+            </button>
+            <button
+              type="button"
+              className="sidebar-collapse-button"
+              onClick={onCollapse}
+              aria-label="Collapse right sidebar"
+              title="Collapse sidebar"
+            >
+              »
+            </button>
+          </div>
+          <div className="sidebar-tab-content">
+            {rightTab === "assistant"
+              ? <AiModule lines={lines} rawStream={rawStream} />
+              : <section className="module automation-module" aria-label="Automation">
+                  <div className="module-header"><span>Automation</span></div>
+                  <div className="module-placeholder">Automation tools will appear here.</div>
+                </section>}
+          </div>
+        </>
+      )}
     </aside>
   );
 }
@@ -582,6 +640,8 @@ function ClientApp() {
   const [mapExits, setMapExits] = useState<MapExit[]>([]);
   const [rightSidebarWidth, setRightSidebarWidth] = useState(260);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(260);
+  const [rightSidebarCollapsed, setRightSidebarCollapsed] = useState(false);
+  const [leftSidebarCollapsed, setLeftSidebarCollapsed] = useState(false);
   const resizingRightSidebar = useRef(false);
   const resizingLeftSidebar = useRef(false);
 
@@ -1064,18 +1124,32 @@ function ClientApp() {
 
       <StatusStrip character={activeCharacter} />
 
-      <div className="workspace" style={{ gridTemplateColumns: `${leftSidebarWidth}px minmax(0, 1fr) ${rightSidebarWidth}px` }}>
-        <div className="left-sidebar-shell">
-          <Sidebar side="left" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} />
-          <div
-            className="sidebar-resize-handle sidebar-resize-handle-right"
-            role="separator"
-            aria-label="Resize left sidebar"
-            onPointerDown={resizeLeftSidebar}
-            onPointerMove={moveLeftSidebar}
-            onPointerUp={stopResizingLeftSidebar}
-            onPointerCancel={stopResizingLeftSidebar}
-          />
+      <div className="workspace" style={{ gridTemplateColumns: `${leftSidebarCollapsed ? "36px" : `${leftSidebarWidth}px`} minmax(0, 1fr) ${rightSidebarCollapsed ? "36px" : `${rightSidebarWidth}px`}` }}>
+        <div className={`left-sidebar-shell ${leftSidebarCollapsed ? "left-sidebar-shell-collapsed" : ""}`}>
+          {leftSidebarCollapsed ? (
+            <button
+              type="button"
+              className="sidebar-expand-button"
+              onClick={() => setLeftSidebarCollapsed(false)}
+              aria-label="Expand left sidebar"
+              title="Expand sidebar"
+            >
+              »
+            </button>
+          ) : (
+            <>
+              <Sidebar side="left" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} onCollapse={() => setLeftSidebarCollapsed(true)} />
+              <div
+                className="sidebar-resize-handle sidebar-resize-handle-right"
+                role="separator"
+                aria-label="Resize left sidebar"
+                onPointerDown={resizeLeftSidebar}
+                onPointerMove={moveLeftSidebar}
+                onPointerUp={stopResizingLeftSidebar}
+                onPointerCancel={stopResizingLeftSidebar}
+              />
+            </>
+          )}
         </div>
         <section className="text-window">
           {lines.map((line, index) => (
@@ -1086,17 +1160,31 @@ function ClientApp() {
           ))}
           <div ref={bottomRef} />
         </section>
-        <div className="right-sidebar-shell">
-          <div
-            className="sidebar-resize-handle"
-            role="separator"
-            aria-label="Resize right sidebar"
-            onPointerDown={resizeRightSidebar}
-            onPointerMove={moveRightSidebar}
-            onPointerUp={stopResizingRightSidebar}
-            onPointerCancel={stopResizingRightSidebar}
-          />
-          <Sidebar side="right" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} />
+        <div className={`right-sidebar-shell ${rightSidebarCollapsed ? "right-sidebar-shell-collapsed" : ""}`}>
+          {rightSidebarCollapsed ? (
+            <button
+              type="button"
+              className="sidebar-expand-button"
+              onClick={() => setRightSidebarCollapsed(false)}
+              aria-label="Expand right sidebar"
+              title="Expand sidebar"
+            >
+              «
+            </button>
+          ) : (
+            <>
+              <div
+                className="sidebar-resize-handle"
+                role="separator"
+                aria-label="Resize right sidebar"
+                onPointerDown={resizeRightSidebar}
+                onPointerMove={moveRightSidebar}
+                onPointerUp={stopResizingRightSidebar}
+                onPointerCancel={stopResizingRightSidebar}
+              />
+              <Sidebar side="right" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} onCollapse={() => setRightSidebarCollapsed(true)} />
+            </>
+          )}
         </div>
       </div>
 

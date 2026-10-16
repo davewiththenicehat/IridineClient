@@ -52,6 +52,11 @@ The main client displays a compact status strip for health, fatigue, satiation,
 encumbrance, and lighting. Its meters use ranges of 0–100 except lighting,
 which currently assumes a maximum of 150. Health from `SKOOT 8` is stored separately from absolute
 health points reported by `stats`.
+The right sidebar has **AI Assistant** and **Automation** tabs. The assistant
+is identified as **Local Running AI**; the Automation tab is reserved for
+future tools. The right sidebar can be collapsed to give the main output more
+room and expanded again with its arrow control. The left navigation sidebar
+can also be collapsed and restored.
 
 After entering the world from the lobby, the client automatically requests
 `stats` on the second centered `*** Login successful` banner. It waits one
