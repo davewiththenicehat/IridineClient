@@ -1040,7 +1040,7 @@ function ClientApp() {
                     Raw stream window
                   </button>
                   <button type="button" className="dropdown-action" onClick={() => { openParserStateWindow(); setOpenMenu(null); }}>
-                    Parser / character state
+                    Character State
                   </button>
                   <button type="button" className="dropdown-action" onClick={() => { openActionHistoryWindow(); setOpenMenu(null); }}>
                     Action History
@@ -1415,7 +1415,7 @@ function openParserStateWindow() {
     }
 
     const parserWindow = new WebviewWindow("parser-state", {
-      title: "Iridine Parser / Character State",
+      title: "Iridine Character State",
       url: "/index.html?window=parser-state",
       width: 1050,
       height: 750,
@@ -1506,7 +1506,7 @@ function ParserStateWindow() {
     <main className="raw-window-page parser-window">
       <header className="raw-window-header parser-window-header">
         <div>
-          <div>Parser / Character State</div>
+          <div>Character State</div>
           <div className="parser-subtitle">
             Active character: {snapshot.active_character ?? "Not identified"} · {snapshot.characters.length} tracked
           </div>

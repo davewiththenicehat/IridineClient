@@ -24,7 +24,7 @@ Password input and the generated login hash are not included.
 
 ## Parser and character state (Phase 3)
 
-Use **Tools → Parser / character state** to inspect structured events and the
+Use **Tools → Character State** to inspect structured events and the
 latest state confirmed by parsed game output. The parser handles incoming
 TCP data incrementally, so a line split across network reads is held until
 complete, including CR-only as well as LF/CRLF line endings. It currently
