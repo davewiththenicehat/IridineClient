@@ -5,7 +5,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, ErrorKind, Read, Write},
-    net::TcpStream,
+    net::{Shutdown, TcpStream},
     process::{Child, Command},
     sync::OnceLock,
     sync::{
@@ -24,6 +24,7 @@ const CHATGPT_BRIDGE_PORT: u16 = 34685;
 
 struct ClientState {
     stream: Arc<Mutex<Option<TcpStream>>>,
+    connection_generation: Arc<AtomicU64>,
     login_phase: Arc<Mutex<LoginPhase>>,
     username: Arc<Mutex<Option<String>>>,
     parser: Arc<Mutex<ParserState>>,
@@ -3117,6 +3118,9 @@ fn should_request_character_stats(login_success_count: &mut usize) -> bool {
 fn start_reader_thread(
     app: AppHandle,
     mut reader_stream: TcpStream,
+    stream: Arc<Mutex<Option<TcpStream>>>,
+    connection_generation: Arc<AtomicU64>,
+    generation: u64,
     login_phase: Arc<Mutex<LoginPhase>>,
     parser: Arc<Mutex<ParserState>>,
 ) {
@@ -3127,20 +3131,30 @@ fn start_reader_thread(
         let mut login_detection_buffer = String::new();
 
         loop {
+            if connection_generation.load(Ordering::SeqCst) != generation {
+                break;
+            }
+
             match reader_stream.read(&mut buffer) {
                 Ok(0) => {
-                    if let Ok(mut phase) = login_phase.lock() {
-                        *phase = LoginPhase::Disconnected;
+                    if finish_reader_connection(
+                        generation,
+                        &connection_generation,
+                        &stream,
+                        &login_phase,
+                    ) {
+                        emit_output(
+                            &app,
+                            "\nServer closed the connection.\n",
+                            Some("command".to_string()),
+                        );
                     }
-
-                    emit_output(
-                        &app,
-                        "\nServer closed the connection.\n",
-                        Some("command".to_string()),
-                    );
                     break;
                 }
                 Ok(bytes_read) => {
+                    if connection_generation.load(Ordering::SeqCst) != generation {
+                        break;
+                    }
                     let text = String::from_utf8_lossy(&buffer[..bytes_read]).to_string();
 
                     log_raw(&app, "Receive", &text, None);
@@ -3196,6 +3210,9 @@ fn start_reader_thread(
                             stats_requested = true;
                             // The game rejects stats until its world-entry transition has settled.
                             thread::sleep(Duration::from_secs(1));
+                            if connection_generation.load(Ordering::SeqCst) != generation {
+                                break;
+                            }
                             set_parser_capture(&app, &parser, "stats");
                             if let Err(error) = record_command_send(
                                 &app,
@@ -3225,16 +3242,46 @@ fn start_reader_thread(
                     continue;
                 }
                 Err(error) => {
-                    emit_output(
-                        &app,
-                        format!("\nRead error: {}\n", error),
-                        Some("command".to_string()),
-                    );
+                    if finish_reader_connection(
+                        generation,
+                        &connection_generation,
+                        &stream,
+                        &login_phase,
+                    ) {
+                        emit_output(
+                            &app,
+                            format!("\nRead error: {}\n", error),
+                            Some("command".to_string()),
+                        );
+                    }
                     break;
                 }
             }
         }
     });
+}
+
+fn finish_reader_connection(
+    generation: u64,
+    connection_generation: &AtomicU64,
+    stream: &Mutex<Option<TcpStream>>,
+    login_phase: &Mutex<LoginPhase>,
+) -> bool {
+    let Ok(mut stream) = stream.lock() else {
+        eprintln!("Could not lock connection state after reader stopped.");
+        return false;
+    };
+    if connection_generation.load(Ordering::SeqCst) != generation {
+        return false;
+    }
+    let Ok(mut phase) = login_phase.lock() else {
+        eprintln!("Could not lock login phase after reader stopped.");
+        return false;
+    };
+
+    *stream = None;
+    *phase = LoginPhase::Disconnected;
+    true
 }
 
 #[tauri::command]
@@ -3289,11 +3336,18 @@ fn connect_to_game(
                 *phase_guard = LoginPhase::WaitingForSecret;
             }
 
+            let generation = state
+                .connection_generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
             *stream_guard = Some(stream);
 
             start_reader_thread(
                 app,
                 reader_stream,
+                state.stream.clone(),
+                state.connection_generation.clone(),
+                generation,
                 state.login_phase.clone(),
                 state.parser.clone(),
             );
@@ -3330,6 +3384,39 @@ fn connect_to_game(
             })
         }
     }
+}
+
+#[tauri::command]
+fn reconnect_to_game(
+    app: AppHandle,
+    state: tauri::State<ClientState>,
+) -> Result<ConnectionStatus, String> {
+    state.connection_generation.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut stream_guard = state
+            .stream
+            .lock()
+            .map_err(|_| "Could not lock connection state.".to_string())?;
+        if let Some(stream) = stream_guard.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        let mut phase_guard = state
+            .login_phase
+            .lock()
+            .map_err(|_| "Could not lock login phase.".to_string())?;
+        *phase_guard = LoginPhase::Disconnected;
+    }
+    {
+        let mut username_guard = state
+            .username
+            .lock()
+            .map_err(|_| "Could not lock username.".to_string())?;
+        *username_guard = None;
+    }
+
+    let mut status = connect_to_game(app, state)?;
+    status.message = format!("Reconnect attempt: {}", status.message);
+    Ok(status)
 }
 
 #[tauri::command]
@@ -3546,6 +3633,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(ClientState {
             stream: Arc::new(Mutex::new(None)),
+            connection_generation: Arc::new(AtomicU64::new(0)),
             login_phase: Arc::new(Mutex::new(LoginPhase::Disconnected)),
             username: Arc::new(Mutex::new(None)),
             parser: Arc::new(Mutex::new(ParserState::default())),
@@ -3576,6 +3664,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             connect_to_game,
+            reconnect_to_game,
             get_connection_status,
             send_command,
             save_logging_settings,

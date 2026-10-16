@@ -1,6 +1,12 @@
 # IridineClient
 Web client for the game, The Eternal City
 
+## Connection
+
+Use **Connection → Verify Connection Status** to refresh the displayed
+connection state. **Connection → Reconnect** closes the current game socket,
+opens a new one, and restarts the login flow; log in again when prompted.
+
 ## Error history
 
 The client appends detected failures and errors to `audit-history.jsonl`

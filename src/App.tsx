@@ -794,6 +794,26 @@ function ClientApp() {
     }
   }
 
+  async function reconnectToGame() {
+    try {
+      const status = await invoke<ConnectionStatus>("reconnect_to_game");
+      setConnectionStatus(status);
+      setInputMode(status.input_mode);
+      setLines((currentLines) => [
+        ...currentLines,
+        {
+          kind: status.connected ? "system" : "error",
+          text: status.message,
+        },
+      ]);
+    } catch (error) {
+      setLines((currentLines) => [
+        ...currentLines,
+        { kind: "error", text: `Reconnect error: ${String(error)}` },
+      ]);
+    }
+  }
+
   async function sendCommand() {
     const trimmed = command.trim();
 
@@ -996,8 +1016,11 @@ function ClientApp() {
                   <div className="menu-info">Port: {connectionStatus?.port ?? "Unknown"}</div>
                   <div className="menu-info">Status: {connectionStatus?.message ?? "Unknown"}</div>
                   <div className="menu-info">Input: {inputMode}</div>
-                  <button type="button" className="dropdown-action" onClick={() => { refreshConnectionStatus(); setOpenMenu(null); }}>
-                    Refresh status
+                  <button type="button" className="dropdown-action" onClick={() => { void refreshConnectionStatus(); setOpenMenu(null); }}>
+                    Verify Connection Status
+                  </button>
+                  <button type="button" className="dropdown-action" onClick={() => { void reconnectToGame(); setOpenMenu(null); }}>
+                    Reconnect
                   </button>
                 </div>
               )}
