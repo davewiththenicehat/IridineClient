@@ -7,7 +7,7 @@ The client appends detected failures and errors to `audit-history.jsonl`
 in the Tauri application data folder. This includes connection, command,
 login, parser, and action-history failures. Normal commands, character state
 changes, combat results, and raw server traffic are not written to this file.
-Use **Tools → Errors / action history → Errors** to inspect the latest 2,000
+Use **Tools → Errors** to inspect the latest 2,000
 error entries; the file persists across restarts. Older entries from before
 this error-only behavior may remain in the legacy `automation-history.jsonl`
 file, but the viewer omits non-error entries and includes its errors.
@@ -95,7 +95,8 @@ Parsed state is updated from incoming server output whether it follows a
 command or arrives as an unsolicited status change; it does not require the
 client to have sent a command immediately beforehand.
 
-Opening the history view refreshes errors and action records independently,
-so a failure to load one history does not prevent the other from being shown.
+Action History opens in its own resizable window and updates as new action
+records arrive. Errors remain in a separate in-client display; refreshing it
+loads only error entries.
 Internal `SKOOT 8` and `SKOOT 9` status lines are hidden from the main output
 while their values remain available to the status strip and parser.

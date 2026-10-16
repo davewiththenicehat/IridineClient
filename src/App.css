@@ -767,10 +767,6 @@ body {
   overflow-wrap: anywhere;
 }
 
-.history-tabs {
-  flex: 0 0 auto;
-}
-
 .action-record details {
   margin-top: 8px;
   color: #a9c2bb;
