@@ -12,7 +12,8 @@ error entries; the file persists across restarts. Older entries from before
 this error-only behavior may remain in the legacy `automation-history.jsonl`
 file, but the viewer omits non-error entries and includes its errors.
 
-This history is separate from the optional Raw Log and Screen Log settings.
+This history is separate from the optional Raw Text Logging and Play Text
+Logging settings.
 Password input and the generated login hash are not included.
 
 ## Parser and character state (Phase 3)
@@ -90,7 +91,7 @@ every field is modeled. The available sample log did not contain the actual
 skills listing format. Unknown values stay unknown; qualitative condition
 messages are not converted into numeric values. Parser state and recent
 events are currently in memory for the running client; raw received text is
-available through the optional Raw Log.
+available through the optional Raw Text Logging.
 Parsed state is updated from incoming server output whether it follows a
 command or arrives as an unsolicited status change; it does not require the
 client to have sent a command immediately beforehand.

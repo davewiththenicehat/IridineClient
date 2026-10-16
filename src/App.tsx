@@ -1026,10 +1026,10 @@ function ClientApp() {
                     Errors
                   </button>
                   <button type="button" className="dropdown-action" onClick={() => { setLogSettings("screen"); setOpenMenu(null); }}>
-                    Screen Log
+                    Play Text Logging
                   </button>
                   <button type="button" className="dropdown-action" onClick={() => { setLogSettings("raw"); setOpenMenu(null); }}>
-                    Raw Log
+                    Raw Text Logging
                   </button>
                 </div>
               )}
@@ -1156,9 +1156,12 @@ function ClientApp() {
       )}
 
       {logSettings && (
-        <section className="raw-window log-settings-window" aria-label={`${logSettings} log settings`}>
+        <section
+          className="raw-window log-settings-window"
+          aria-label={logSettings === "raw" ? "Raw Text Logging settings" : "Play Text Logging settings"}
+        >
           <div className="raw-window-header">
-            <span>{logSettings === "raw" ? "Raw Log" : "Screen Log"}</span>
+            <span>{logSettings === "raw" ? "Raw Text Logging" : "Play Text Logging"}</span>
             <button type="button" onClick={() => setLogSettings(null)}>Close</button>
           </div>
           <div className="log-settings-body">
@@ -1170,7 +1173,7 @@ function ClientApp() {
             <label>Log folder</label>
             <input className="log-path" value={logSettings === "raw" ? rawFolder : screenFolder} readOnly />
             <label className="dropdown-check"><input type="checkbox" checked={logSettings === "raw" ? rawTimestamps : screenLogTimestamps} onChange={(event) => logSettings === "raw" ? saveRawTimestamps(event.target.checked) : saveScreenLogTimestamps(event.target.checked)} /> Provide timestamps</label>
-            <p>{logSettings === "raw" ? "Raw Send and Receive data is written to one file for the session." : "This log mirrors the processed text shown on screen."}</p>
+            <p>{logSettings === "raw" ? "This log records text exactly as it is received from the server." : "This log mirrors the processed text shown to players on main screen."}</p>
           </div>
         </section>
       )}
