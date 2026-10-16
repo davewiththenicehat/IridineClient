@@ -46,6 +46,12 @@ encumbrance, and lighting. Its meters use ranges of 0–100 except lighting,
 which currently assumes a maximum of 150. Health from `SKOOT 8` is stored separately from absolute
 health points reported by `stats`.
 
+After entering the world from the lobby, the client automatically requests
+`stats` on the second centered `*** Login successful` banner. It waits one
+second after that banner because the game may reject `stats` while the
+world-entry transition is still completing. The response is captured by the
+parser like a manually issued `stats` command.
+
 ## Action history and outcomes (Phase 4)
 
 The **Tools → Audit / action history → Actions** view stores combat and
@@ -54,7 +60,9 @@ combat in `combat.jsonl`, non-combat in `noncombat.jsonl`. Action records
 include the character, sent command and ID, classified action type, target,
 parsed success/roll and combat flags, state before and after (including wielded
 items), related parser events, and busy timing through `You are no longer
-busy.` Combat outcomes retain the cleaned complete attack line and any parsed
+busy.` A no-longer-busy response also completes an action when the latest
+parsed character state already says the character is not busy. Combat outcomes
+retain the cleaned complete attack line and any parsed
 damage descriptions with locations, or an absorption message when no wound
 description is present. Room-wide damage messages are not copied into action
 history. Wound condition is tracked separately from the character's `cond`
@@ -86,3 +94,8 @@ available through the optional Raw Log.
 Parsed state is updated from incoming server output whether it follows a
 command or arrives as an unsolicited status change; it does not require the
 client to have sent a command immediately beforehand.
+
+Opening the history view refreshes errors and action records independently,
+so a failure to load one history does not prevent the other from being shown.
+Internal `SKOOT 8` and `SKOOT 9` status lines are hidden from the main output
+while their values remain available to the status strip and parser.

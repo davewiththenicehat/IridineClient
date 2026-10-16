@@ -203,7 +203,7 @@ function filterServerText(text: string) {
       for (const match of line.matchAll(/(-?\d+),(-?\d+),(\d+),(#[\da-f]+),[\d.]+/gi)) rooms.push({ x: Number(match[1]), y: Number(match[2]), size: Number(match[3]), color: match[4] });
     } else if (/^\s*SKOOT\s+10\b/i.test(line)) {
       for (const match of line.matchAll(/(-?\d+),(-?\d+),([a-z]+),(\d+)/gi)) exits.push({ x: Number(match[1]), y: Number(match[2]), direction: match[3].toLowerCase(), open: match[4] === "1" });
-    } else visibleLines.push(line);
+    } else if (!/^\s*SKOOT\s+[89]\b/i.test(line)) visibleLines.push(line);
   }
   return { visibleText: visibleLines.join("\n"), compassExits, rooms, exits };
 }
@@ -591,6 +591,7 @@ function ClientApp() {
   const autoConnectStartedRef = useRef(false);
   const loggedLineCountRef = useRef(0);
   const lineTimestampsRef = useRef<Record<number, number>>({});
+  const historyRefreshRef = useRef(0);
 
   const activeCharacter = parserSnapshot?.characters.find(
     (character) => character.name === parserSnapshot.active_character,
@@ -950,24 +951,29 @@ function ClientApp() {
   async function openAuditHistory() {
     setShowAuditHistory(true);
     setAuditError(null);
-    try {
-      const [events, records] = await Promise.all([
-        invoke<AuditEvent[]>("get_audit_history"),
-        invoke<ActionRecord[]>("get_action_history"),
-      ]);
-      setAuditEvents((current) => {
-        const byId = new Map(events.map((event) => [event.id, event]));
-        for (const event of current) byId.set(event.id, event);
-        return [...byId.values()].slice(-2000);
-      });
-      setActionRecords((current) => {
-        const byId = new Map(current.map((record) => [record.id, record]));
-        for (const record of records) byId.set(record.id, record);
-        return [...byId.values()].sort((a, b) => a.sentAtMs - b.sentAtMs).slice(-2000);
-      });
-    } catch (error) {
-      setAuditError(String(error));
+    const refreshId = ++historyRefreshRef.current;
+    const [eventsResult, recordsResult] = await Promise.allSettled([
+      invoke<AuditEvent[]>("get_audit_history"),
+      invoke<ActionRecord[]>("get_action_history"),
+    ]);
+    if (refreshId !== historyRefreshRef.current) return;
+
+    const errors: string[] = [];
+    if (eventsResult.status === "fulfilled") {
+      setAuditEvents(eventsResult.value);
+    } else {
+      errors.push(`Could not refresh errors: ${String(eventsResult.reason)}`);
     }
+    if (recordsResult.status === "fulfilled") {
+      setActionRecords(
+        [...recordsResult.value]
+          .sort((a, b) => a.sentAtMs - b.sentAtMs)
+          .slice(-2000),
+      );
+    } else {
+      errors.push(`Could not refresh actions: ${String(recordsResult.reason)}`);
+    }
+    setAuditError(errors.length > 0 ? errors.join("\n") : null);
   }
 
   function formatTimestamp(timestamp: number) {

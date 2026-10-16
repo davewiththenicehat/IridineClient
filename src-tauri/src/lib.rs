@@ -2350,6 +2350,17 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
             false,
             &line,
         );
+        if parser.active_action.is_some() {
+            push_parser_event(
+                parser,
+                "character.busy.ended",
+                character_name.clone(),
+                &line,
+                "confirmed",
+                false,
+                serde_json::json!({ "value": false }),
+            );
+        }
     } else if lower.contains("you will be busy for")
         || lower.contains("you are busy for")
         || lower.contains("you will be busy")
@@ -3078,6 +3089,31 @@ fn request_auth_key(username: &str, password: &str) -> Result<String, String> {
     Err("Username or password incorrect, or TEC did not return an auth key.".to_string())
 }
 
+fn contains_login_success(buffer: &mut String, text: &str) -> bool {
+    const LOGIN_MARKER: &str = "<center>*** login successful";
+
+    buffer.push_str(text);
+    if buffer.to_ascii_lowercase().contains(LOGIN_MARKER) {
+        buffer.clear();
+        return true;
+    }
+
+    *buffer = buffer
+        .chars()
+        .rev()
+        .take(LOGIN_MARKER.chars().count() - 1)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    false
+}
+
+fn should_request_character_stats(login_success_count: &mut usize) -> bool {
+    *login_success_count += 1;
+    *login_success_count == 2
+}
+
 fn start_reader_thread(
     app: AppHandle,
     mut reader_stream: TcpStream,
@@ -3086,6 +3122,9 @@ fn start_reader_thread(
 ) {
     thread::spawn(move || {
         let mut buffer = [0_u8; 4096];
+        let mut stats_requested = false;
+        let mut login_success_count = 0;
+        let mut login_detection_buffer = String::new();
 
         loop {
             match reader_stream.read(&mut buffer) {
@@ -3144,12 +3183,39 @@ fn start_reader_thread(
                         );
                     }
 
-                    if text.contains("*** Login successful") {
+                    if contains_login_success(&mut login_detection_buffer, &text) {
                         if let Ok(mut phase) = login_phase.lock() {
                             *phase = LoginPhase::Authenticated;
                         }
 
                         emit_output(&app, "", Some("command".to_string()));
+
+                        if !stats_requested
+                            && should_request_character_stats(&mut login_success_count)
+                        {
+                            stats_requested = true;
+                            // The game rejects stats until its world-entry transition has settled.
+                            thread::sleep(Duration::from_secs(1));
+                            set_parser_capture(&app, &parser, "stats");
+                            if let Err(error) = record_command_send(
+                                &app,
+                                &mut reader_stream,
+                                "stats\n",
+                                "stats",
+                                "app",
+                                "Load character state after login",
+                            ) {
+                                set_parser_capture(&app, &parser, "");
+                                emit_output(
+                                    &app,
+                                    format!(
+                                        "\nCould not automatically request character stats: {}\n",
+                                        error
+                                    ),
+                                    Some("command".to_string()),
+                                );
+                            }
+                        }
                     }
                 }
                 Err(error)
@@ -3533,6 +3599,60 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_login_success_split_across_socket_reads() {
+        let mut buffer = String::new();
+
+        assert!(!contains_login_success(
+            &mut buffer,
+            "It is early evening.\r\n<center>*** Login suc"
+        ));
+        assert!(contains_login_success(
+            &mut buffer,
+            "cessful (71.10.155.172) ***\r\n"
+        ));
+        assert!(!contains_login_success(
+            &mut buffer,
+            "You see a small lean-to."
+        ));
+    }
+
+    #[test]
+    fn requests_character_stats_after_world_entry_banner() {
+        let mut login_success_count = 0;
+
+        assert!(!should_request_character_stats(&mut login_success_count));
+        assert!(should_request_character_stats(&mut login_success_count));
+        assert!(!should_request_character_stats(&mut login_success_count));
+    }
+
+    #[test]
+    fn detects_centered_login_success_among_multiple_lines_in_one_packet() {
+        let mut buffer = String::new();
+
+        assert!(contains_login_success(
+            &mut buffer,
+            "SKOOT 8 Health,100\r\n\
+             SKOOT 8 Fatigue,100\r\n\
+             <center>*** Login successful (71.10.155.172) ***</center>\r\n\
+             <center>** Last connection at 4:08 pm **</center>\r\n"
+        ));
+    }
+
+    #[test]
+    fn ignores_login_success_text_without_centered_banner() {
+        let mut buffer = String::new();
+
+        assert!(!contains_login_success(
+            &mut buffer,
+            "Another player says: *** Login successful"
+        ));
+        assert!(!contains_login_success(
+            &mut buffer,
+            "<center>** Login successful"
+        ));
+    }
 
     #[test]
     fn error_history_accepts_only_error_and_failure_events() {
@@ -4192,6 +4312,51 @@ mod tests {
         assert_eq!(action.outcome.hit, Some(false));
         assert!(action.busy_duration_ms.is_some());
         assert_eq!(action.status, "completed");
+    }
+
+    #[test]
+    fn completes_action_when_busy_is_already_false() {
+        let character_name = "Current character (unidentified)";
+        let mut parser = ParserState {
+            active_character: Some(character_name.to_string()),
+            ..ParserState::default()
+        };
+        parser.characters.insert(
+            character_name.to_string(),
+            CharacterState {
+                name: character_name.to_string(),
+                busy: Some(false),
+                ..CharacterState::default()
+            },
+        );
+        let pending = PendingCommand {
+            command_id: "command_busy_already_false".to_string(),
+            command: "shoot rabid hound".to_string(),
+            character: Some(character_name.to_string()),
+            sent_at_ms: Local::now().timestamp_millis(),
+            state_before: action_state_snapshot(&parser),
+        };
+        let mut action = make_action_record(pending, "Combat Action", "combat.unclassified");
+        action.status = "result_received".to_string();
+        action.outcome.hit = Some(true);
+        parser.active_action = Some(action);
+
+        process_input_chunk(&mut parser, "You are no longer busy.\r");
+
+        assert!(parser.active_action.is_none());
+        let action = parser.action_updates.last().unwrap();
+        assert_eq!(action.status, "completed");
+        assert!(action.busy_ended_at_ms.is_some());
+        assert_eq!(
+            action.busy_duration_ms,
+            Some(action.busy_ended_at_ms.unwrap() - action.sent_at_ms)
+        );
+        assert!(
+            action
+                .events
+                .iter()
+                .any(|event| event == "character.busy.ended")
+        );
     }
 
     #[test]
