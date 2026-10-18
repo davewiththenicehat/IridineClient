@@ -88,10 +88,17 @@ body {
 .automation-badge-running { border-color: #367052; background: #14281d; color: #80d59d; }
 .automation-badge-stopped { border-color: #65434a; color: #dd9299; }
 .automation-badge-trigger { border-color: #386479; color: #8ccce0; }
-.automation-state-button { width: 100%; margin-top: 7px; border: 1px solid; border-radius: 3px; padding: 5px; font: inherit; font-size: 9px; font-weight: 700; text-transform: uppercase; }
-.automation-state-button:disabled { opacity: 1; }
+.automation-script-controls { display: flex; align-items: center; gap: 9px; margin-top: 7px; }
+.automation-state-button { min-width: 52px; border: 1px solid #52615f; border-radius: 3px; background: #303a3c; color: #d9e3df; padding: 4px 8px; cursor: pointer; font: inherit; font-size: 9px; font-weight: 700; text-transform: uppercase; }
+.automation-state-button:hover { border-color: #829794; background: #3b4849; color: #fff; }
+.automation-running-step { color: #a9c2bb; font-size: 9px; }
 .automation-state-running { border-color: #367052; background: #14281d; color: #80d59d; }
 .automation-state-start { border-color: #75464a; background: #2a191b; color: #e89a9e; }
+.automation-trigger-toggle { flex: 0 0 auto; border: 1px solid #52615f; border-radius: 8px; background: #252d2f; color: #a9c2bb; padding: 2px 5px; cursor: pointer; font: inherit; font-size: 8px; font-weight: 700; }
+.automation-trigger-toggle:hover { border-color: #829794; color: #fff; }
+.automation-trigger-toggle-enabled { border-color: #386479; color: #8ccce0; }
+.automation-trigger-setting-toggle { margin: 0 0 10px 140px; border: 1px solid #52615f; border-radius: 3px; background: #303a3c; color: #d9e3df; padding: 6px 12px; cursor: pointer; font: inherit; font-size: 11px; font-weight: 700; }
+.automation-trigger-setting-toggle:hover { border-color: #829794; background: #3b4849; color: #fff; }
 .automation-add-button { width: 100%; border: 1px solid #405052; border-radius: 3px; background: #202829; color: #718583; padding: 5px; font: inherit; font-size: 9px; }
 .automation-condition { display: flex; flex-direction: column; gap: 4px; border-left: 2px solid #d8b37d; margin-top: 8px; padding: 2px 0 2px 7px; }
 .automation-condition > span,

@@ -482,36 +482,68 @@ function AiModule({ lines, rawStream }: { lines: OutputLine[]; rawStream: RawStr
   </section>;
 }
 
-function AutomationPreview({ character, onEdit }: { character?: CharacterState; onEdit: (section: "scripts" | "triggers") => void }) {
-  const fatigue = character?.fatigue_percent;
+function AutomationPreview({ onEdit }: { onEdit: (section: "scripts" | "triggers") => void }) {
+  const [settings, setSettings] = useState(() => loadAutomationSettings().data);
+  const [runningScriptId, setRunningScriptId] = useState<number | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    function reloadSettings(event: StorageEvent) {
+      if (event.key === automationSettingsStorageKey) {
+        setSettings(loadAutomationSettings().data);
+      }
+    }
+    window.addEventListener("storage", reloadSettings);
+    return () => window.removeEventListener("storage", reloadSettings);
+  }, []);
+
+  function toggleTrigger(triggerId: number) {
+    const updatedSettings = {
+      ...settings,
+      triggers: settings.triggers.map((trigger) => trigger.id === triggerId
+        ? { ...trigger, enabled: !trigger.enabled }
+        : trigger),
+    };
+    setSettings(updatedSettings);
+    try {
+      localStorage.setItem(automationSettingsStorageKey, JSON.stringify(updatedSettings));
+      setSaveError(null);
+    } catch (error) {
+      console.error("Could not save trigger state", error);
+      setSaveError("Trigger state could not be saved.");
+    }
+  }
 
   return (
     <section className="automation-preview" aria-label="Automation design preview">
-      <div className="automation-preview-banner">DISPLAY-ONLY MOCKUP</div>
-      <div className="automation-preview-character">
-        <span>{character?.name ?? "Character state unavailable"}</span>
-        <strong>{fatigue === null || fatigue === undefined ? "Fatigue —" : `Fatigue ${fatigue}%`}</strong>
-      </div>
-
       <section className="automation-group" aria-labelledby="automation-scripts-heading">
         <div className="automation-section-heading">
           <h3 id="automation-scripts-heading">Scripts</h3>
           <button type="button" className="automation-edit-button" onClick={() => onEdit("scripts")}>Edit</button>
         </div>
-        <article className="automation-card">
-          <div className="automation-card-heading">
-            <strong>Dual Axe Training</strong>
-            <span className="automation-badge automation-badge-running">RUNNING</span>
-          </div>
-          <button type="button" className="automation-state-button automation-state-running" disabled>Pause</button>
-        </article>
-        <article className="automation-card automation-card-secondary">
-          <div className="automation-card-heading">
-            <strong>Rest and Recover</strong>
-            <span className="automation-badge automation-badge-stopped">STOPPED</span>
-          </div>
-          <button type="button" className="automation-state-button automation-state-start" disabled>Start</button>
-        </article>
+        {settings.scripts.map((script) => {
+          const isRunning = runningScriptId === script.id;
+          return (
+            <article className="automation-card" key={script.id}>
+              <div className="automation-card-heading">
+                <strong>{script.name || "Untitled script"}</strong>
+                <span className={`automation-badge ${isRunning ? "automation-badge-running" : "automation-badge-stopped"}`}>
+                  {isRunning ? "RUNNING" : "STOPPED"}
+                </span>
+              </div>
+              <div className="automation-script-controls">
+                <button
+                  type="button"
+                  className="automation-state-button"
+                  onClick={() => setRunningScriptId(isRunning ? null : script.id)}
+                  aria-label={`${isRunning ? "Stop" : "Start"} ${script.name || "Untitled script"}`}
+                >{isRunning ? "Stop" : "Start"}</button>
+                <span className="automation-running-step">Running step: {isRunning ? "1" : "—"}</span>
+              </div>
+            </article>
+          );
+        })}
+        {settings.scripts.length === 0 && <p className="automation-settings-help">No scripts. Select Edit to add one.</p>}
       </section>
 
       <section className="automation-group" aria-labelledby="automation-triggers-heading">
@@ -519,31 +551,27 @@ function AutomationPreview({ character, onEdit }: { character?: CharacterState; 
           <h3 id="automation-triggers-heading">Triggers</h3>
           <button type="button" className="automation-edit-button" onClick={() => onEdit("triggers")}>Edit</button>
         </div>
-        <article className="automation-card automation-trigger">
-          <div className="automation-card-heading">
-            <strong>Recover when fatigued</strong>
-            <span className="automation-badge automation-badge-trigger">ENABLED</span>
-          </div>
-          <div className="automation-condition">
-            <span>WHEN</span>
-            <strong>Fatigue ≤ 15%</strong>
-            <small>{fatigue === null || fatigue === undefined
-              ? "Current fatigue is unavailable"
-              : `Current fatigue: ${fatigue}%${fatigue <= 15 ? " · condition met" : ""}`}</small>
-          </div>
-          <div className="automation-trigger-action">
-            <span>THEN</span>
-            <p>Pause currently running script</p>
-            <span className="automation-flow-arrow">↓</span>
-            <p>Run <strong>Rest and Recover</strong> script once</p>
-          </div>
-        </article>
+        {settings.triggers.map((trigger) => (
+          <article className="automation-card automation-trigger" key={trigger.id}>
+            <div className="automation-card-heading">
+              <strong>{trigger.name || "Untitled trigger"}</strong>
+              <button
+                type="button"
+                className={`automation-trigger-toggle ${trigger.enabled ? "automation-trigger-toggle-enabled" : ""}`}
+                onClick={() => toggleTrigger(trigger.id)}
+                aria-pressed={trigger.enabled}
+              >{trigger.enabled ? "ENABLED" : "DISABLED"}</button>
+            </div>
+          </article>
+        ))}
+        {settings.triggers.length === 0 && <p className="automation-settings-help">No triggers. Select Edit to add one.</p>}
       </section>
+      {saveError && <p className="automation-settings-footer-error" role="alert">{saveError}</p>}
     </section>
   );
 }
 
-function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCollapse, character }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void; rooms: MapRoom[]; mapExits: MapExit[]; lines: OutputLine[]; rawStream: RawStreamEvent[]; onCollapse?: () => void; character?: CharacterState }) {
+function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCollapse }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void; rooms: MapRoom[]; mapExits: MapExit[]; lines: OutputLine[]; rawStream: RawStreamEvent[]; onCollapse?: () => void }) {
   const [rightTab, setRightTab] = useState<"assistant" | "automation">("assistant");
 
   return (
@@ -599,7 +627,7 @@ function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCol
           <div className="sidebar-tab-content">
             {rightTab === "assistant"
               ? <AiModule lines={lines} rawStream={rawStream} />
-              : <AutomationPreview character={character} onEdit={openAutomationSettingsWindow} />}
+              : <AutomationPreview onEdit={openAutomationSettingsWindow} />}
           </div>
         </>
       )}
@@ -1241,7 +1269,7 @@ function ClientApp() {
                 onPointerUp={stopResizingRightSidebar}
                 onPointerCancel={stopResizingRightSidebar}
               />
-              <Sidebar side="right" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} onCollapse={() => setRightSidebarCollapsed(true)} character={activeCharacter} />
+              <Sidebar side="right" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} onCollapse={() => setRightSidebarCollapsed(true)} />
             </>
           )}
         </div>
@@ -1598,10 +1626,14 @@ type AutomationAfterTrigger = "resume" | "switch" | "stop";
 type AutomationTriggerPreview = {
   id: number;
   name: string;
+  enabled: boolean;
   conditions: AutomationTriggerCondition[];
   steps: AutomationStepPreview[];
   afterTrigger: AutomationAfterTrigger;
   switchScriptId: number | null;
+};
+type AutomationTriggerInput = Omit<AutomationTriggerPreview, "enabled"> & {
+  enabled?: boolean;
 };
 type AutomationScriptPreview = {
   id: number;
@@ -1619,7 +1651,7 @@ type AutomationScriptInput = Omit<AutomationScriptPreview, "disableTriggerOnStop
 };
 type AutomationSettingsInput = {
   scripts: AutomationScriptInput[];
-  triggers: (Pick<AutomationTriggerPreview, "id" | "name"> & Partial<Omit<AutomationTriggerPreview, "id" | "name">>)[];
+  triggers: (Pick<AutomationTriggerInput, "id" | "name"> & Partial<Omit<AutomationTriggerInput, "id" | "name">>)[];
 };
 
 const waitKindLabels: Record<AutomationWaitKind, string> = {
@@ -1682,11 +1714,12 @@ function isAutomationScript(value: unknown): value is AutomationScriptInput {
         && script.disableTriggerOnStopIds.every((id) => typeof id === "number")));
 }
 
-function isAutomationTrigger(value: unknown): value is AutomationTriggerPreview {
+function isAutomationTrigger(value: unknown): value is AutomationTriggerInput {
   if (typeof value !== "object" || value === null) return false;
   const trigger = value as Record<string, unknown>;
   return typeof trigger.id === "number"
     && typeof trigger.name === "string"
+    && (trigger.enabled === undefined || typeof trigger.enabled === "boolean")
     && Array.isArray(trigger.conditions)
     && trigger.conditions.every(isAutomationTriggerCondition)
     && Array.isArray(trigger.steps)
@@ -1758,6 +1791,7 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
       {
         id: 1,
         name: "Recover when fatigued",
+        enabled: false,
         conditions: defaultConditions,
         steps: defaultTriggerSteps,
         afterTrigger: "resume",
@@ -1766,6 +1800,7 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
       {
         id: 2,
         name: "Stop on health threshold",
+        enabled: false,
         conditions: [{ ...defaultConditions[0], id: 1, stateName: "Health" }],
         steps: [{ id: 1, action: "", waitKind: "busy", waitValue: "" }],
         afterTrigger: "resume",
@@ -1783,6 +1818,7 @@ function isAutomationSettingsData(value: unknown): value is AutomationSettingsIn
     if (typeof trigger !== "object" || trigger === null) return false;
     const candidate = trigger as Record<string, unknown>;
     if (typeof candidate.id !== "number" || typeof candidate.name !== "string") return false;
+    if (candidate.enabled !== undefined && typeof candidate.enabled !== "boolean") return false;
     if (candidate.conditions !== undefined
       && (!Array.isArray(candidate.conditions) || !candidate.conditions.every(isAutomationTriggerCondition))) return false;
     if (candidate.steps !== undefined
@@ -1818,6 +1854,7 @@ function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationS
     triggers: data.triggers.map((trigger) => {
       return {
         ...trigger,
+        enabled: trigger.enabled ?? false,
         conditions: trigger.conditions ?? [{
           id: 1,
           kind: "character-state",
@@ -2029,6 +2066,17 @@ function AutomationSettingsWindow() {
     }
   }, [settings]);
 
+  useEffect(() => {
+    function reloadSettings(event: StorageEvent) {
+      if (event.key !== automationSettingsStorageKey) return;
+      const loaded = loadAutomationSettings();
+      setSettings(loaded.data);
+      setSaveError(loaded.error);
+    }
+    window.addEventListener("storage", reloadSettings);
+    return () => window.removeEventListener("storage", reloadSettings);
+  }, []);
+
   function updateSelectedScript(update: (script: AutomationScriptPreview) => AutomationScriptPreview) {
     if (!selectedScript) return;
     setSettings((current) => ({
@@ -2069,6 +2117,7 @@ function AutomationSettingsWindow() {
     const trigger: AutomationTriggerPreview = {
       id,
       name: `New trigger ${id}`,
+      enabled: false,
       conditions: [{ id: 1, kind: "busy", stateName: "Fatigue", stateOperator: "at-or-below", stateValue: "15", value: "" }],
       steps: [{ id: 1, action: "", waitKind: "busy", waitValue: "" }],
       afterTrigger: "resume",
@@ -2170,6 +2219,7 @@ function AutomationSettingsWindow() {
         const trigger: AutomationTriggerPreview = {
           ...imported,
           id,
+          enabled: imported.enabled ?? false,
           switchScriptId: imported.switchScriptId !== null && validScriptIds.has(imported.switchScriptId)
             ? imported.switchScriptId
             : settings.scripts[1]?.id ?? settings.scripts[0]?.id ?? null,
@@ -2330,7 +2380,7 @@ function AutomationSettingsWindow() {
             {selectedScript ? (
               <>
                 <div className="automation-settings-step-header">
-                  <span>Order</span>
+                  <span>Step</span>
                   <span>action</span>
                   <span>Go to next action after</span>
                 </div>
@@ -2464,6 +2514,12 @@ function AutomationSettingsWindow() {
                     onChange={(event) => updateSelectedTrigger((trigger) => ({ ...trigger, name: event.target.value }))}
                   />
                 </label>
+                <button
+                  type="button"
+                  className="automation-trigger-setting-toggle"
+                  onClick={() => updateSelectedTrigger((trigger) => ({ ...trigger, enabled: !trigger.enabled }))}
+                  aria-pressed={selectedTrigger.enabled}
+                >{selectedTrigger.enabled ? "Enabled" : "Disabled"}</button>
                 <h3>Runs when</h3>
                 <div className="automation-trigger-conditions">
                   {selectedTrigger.conditions.map((condition, conditionIndex) => (
@@ -2573,7 +2629,7 @@ function AutomationSettingsWindow() {
                   <span>and run these actions:</span>
                 </div>
                 <div className="automation-settings-step-header">
-                  <span>Order</span>
+                  <span>Step</span>
                   <span>action</span>
                   <span>Go to next action after</span>
                 </div>
