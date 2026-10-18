@@ -481,7 +481,68 @@ function AiModule({ lines, rawStream }: { lines: OutputLine[]; rawStream: RawStr
   </section>;
 }
 
-function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCollapse }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void; rooms: MapRoom[]; mapExits: MapExit[]; lines: OutputLine[]; rawStream: RawStreamEvent[]; onCollapse?: () => void }) {
+function AutomationPreview({ character, onEdit }: { character?: CharacterState; onEdit: (section: "scripts" | "triggers") => void }) {
+  const fatigue = character?.fatigue_percent;
+
+  return (
+    <section className="automation-preview" aria-label="Automation design preview">
+      <div className="automation-preview-banner">DISPLAY-ONLY MOCKUP</div>
+      <div className="automation-preview-character">
+        <span>{character?.name ?? "Character state unavailable"}</span>
+        <strong>{fatigue === null || fatigue === undefined ? "Fatigue —" : `Fatigue ${fatigue}%`}</strong>
+      </div>
+
+      <section className="automation-group" aria-labelledby="automation-scripts-heading">
+        <div className="automation-section-heading">
+          <h3 id="automation-scripts-heading">Scripts</h3>
+          <button type="button" className="automation-edit-button" onClick={() => onEdit("scripts")}>Edit</button>
+        </div>
+        <article className="automation-card">
+          <div className="automation-card-heading">
+            <strong>Dual Axe Training</strong>
+            <span className="automation-badge automation-badge-running">RUNNING</span>
+          </div>
+          <button type="button" className="automation-state-button automation-state-running" disabled>Pause</button>
+        </article>
+        <article className="automation-card automation-card-secondary">
+          <div className="automation-card-heading">
+            <strong>Rest and Recover</strong>
+            <span className="automation-badge automation-badge-stopped">STOPPED</span>
+          </div>
+          <button type="button" className="automation-state-button automation-state-start" disabled>Start</button>
+        </article>
+      </section>
+
+      <section className="automation-group" aria-labelledby="automation-triggers-heading">
+        <div className="automation-section-heading">
+          <h3 id="automation-triggers-heading">Triggers</h3>
+          <button type="button" className="automation-edit-button" onClick={() => onEdit("triggers")}>Edit</button>
+        </div>
+        <article className="automation-card automation-trigger">
+          <div className="automation-card-heading">
+            <strong>Recover when fatigued</strong>
+            <span className="automation-badge automation-badge-trigger">ENABLED</span>
+          </div>
+          <div className="automation-condition">
+            <span>WHEN</span>
+            <strong>Fatigue ≤ 15%</strong>
+            <small>{fatigue === null || fatigue === undefined
+              ? "Current fatigue is unavailable"
+              : `Current fatigue: ${fatigue}%${fatigue <= 15 ? " · condition met" : ""}`}</small>
+          </div>
+          <div className="automation-trigger-action">
+            <span>THEN</span>
+            <p>Pause currently running script</p>
+            <span className="automation-flow-arrow">↓</span>
+            <p>Run <strong>Rest and Recover</strong> script once</p>
+          </div>
+        </article>
+      </section>
+    </section>
+  );
+}
+
+function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCollapse, character }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void; rooms: MapRoom[]; mapExits: MapExit[]; lines: OutputLine[]; rawStream: RawStreamEvent[]; onCollapse?: () => void; character?: CharacterState }) {
   const [rightTab, setRightTab] = useState<"assistant" | "automation">("assistant");
 
   return (
@@ -537,10 +598,7 @@ function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCol
           <div className="sidebar-tab-content">
             {rightTab === "assistant"
               ? <AiModule lines={lines} rawStream={rawStream} />
-              : <section className="module automation-module" aria-label="Automation">
-                  <div className="module-header"><span>Automation</span></div>
-                  <div className="module-placeholder">Automation tools will appear here.</div>
-                </section>}
+              : <AutomationPreview character={character} onEdit={openAutomationSettingsWindow} />}
           </div>
         </>
       )}
@@ -1182,7 +1240,7 @@ function ClientApp() {
                 onPointerUp={stopResizingRightSidebar}
                 onPointerCancel={stopResizingRightSidebar}
               />
-              <Sidebar side="right" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} onCollapse={() => setRightSidebarCollapsed(true)} />
+              <Sidebar side="right" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} onCollapse={() => setRightSidebarCollapsed(true)} character={activeCharacter} />
             </>
           )}
         </div>
@@ -1489,6 +1547,116 @@ function formatRawTimestamp(timestamp: number) {
   return new Date(timestamp).toISOString().replace("T", " ").replace("Z", "");
 }
 
+function openAutomationSettingsWindow(section: "scripts" | "triggers") {
+  const url = `/index.html?window=automation-settings&section=${section}`;
+  if (!("__TAURI_INTERNALS__" in window)) {
+    window.open(url, "iridine-automation-settings", "width=820,height=680,resizable=yes");
+    return;
+  }
+
+  void WebviewWindow.getByLabel("automation-settings").then((existing) => {
+    if (existing) {
+      void existing.show();
+      void existing.setFocus();
+      return;
+    }
+
+    const settingsWindow = new WebviewWindow("automation-settings", {
+      title: "Scripts and Triggers",
+      url,
+      width: 820,
+      height: 680,
+      minWidth: 620,
+      minHeight: 480,
+      resizable: true,
+    });
+    settingsWindow.once("tauri://error", (event) => console.error("Automation settings window error", event));
+  }).catch((error) => console.error("Could not open automation settings window", error));
+}
+
+function AutomationSettingsWindow() {
+  const section = new URLSearchParams(window.location.search).get("section") === "triggers" ? "triggers" : "scripts";
+  const [tab, setTab] = useState<"scripts" | "triggers">(section);
+
+  return (
+    <main className="raw-window-page automation-settings-window">
+      <header className="raw-window-header">
+        <div>
+          <div>Scripts and Triggers</div>
+          <small className="automation-settings-subtitle">Display-only design preview · Settings are not saved</small>
+        </div>
+      </header>
+      <nav className="parser-tabs">
+        <button type="button" className={tab === "scripts" ? "parser-tab-active" : ""} onClick={() => setTab("scripts")}>Scripts</button>
+        <button type="button" className={tab === "triggers" ? "parser-tab-active" : ""} onClick={() => setTab("triggers")}>Triggers</button>
+      </nav>
+      <div className="automation-settings-content">
+        {tab === "scripts" ? (
+          <>
+            <h2>Script settings</h2>
+            <label className="automation-settings-field">
+              Script
+              <select value="dual-axe-training" disabled>
+                <option value="dual-axe-training">Dual Axe Training</option>
+                <option value="rest-and-recover">Rest and Recover</option>
+              </select>
+            </label>
+            <label className="automation-settings-field">
+              Name
+              <input value="Dual Axe Training" readOnly />
+            </label>
+            <h3>Script steps</h3>
+            <div className="automation-settings-step"><span>1</span><code>lb</code><span>Wait until no longer busy</span></div>
+            <div className="automation-settings-step"><span>2</span><code>st</code><span>Wait until no longer busy</span></div>
+            <button type="button" className="automation-add-button" disabled>+ Add step</button>
+            <h3>Triggers controlled by this script</h3>
+            <p className="automation-settings-help">When this script starts, its selected triggers are enabled. When it stops, the triggers it enabled are disabled.</p>
+            <label className="automation-settings-check"><input type="checkbox" checked readOnly /> Recover when fatigued</label>
+            <label className="automation-settings-check"><input type="checkbox" disabled /> Stop on health threshold</label>
+          </>
+        ) : (
+          <>
+            <h2>Trigger settings</h2>
+            <label className="automation-settings-field">
+              Trigger
+              <select value="recover-when-fatigued" disabled>
+                <option value="recover-when-fatigued">Recover when fatigued</option>
+              </select>
+            </label>
+            <label className="automation-settings-field">
+              Name
+              <input value="Recover when fatigued" readOnly />
+            </label>
+            <h3>Condition</h3>
+            <div className="automation-settings-condition">
+              <span>Character state</span>
+              <select value="fatigue" disabled><option value="fatigue">Fatigue</option></select>
+              <select value="at-or-below" disabled><option value="at-or-below">is at or below</option></select>
+              <input value="15" readOnly aria-label="Fatigue threshold" />
+              <span>%</span>
+            </div>
+            <h3>When condition is met</h3>
+            <ol className="automation-settings-actions">
+              <li>Pause the currently running script</li>
+              <li>Run <strong>Rest and Recover</strong> script once</li>
+            </ol>
+            <h3>After the triggered script finishes</h3>
+            <label className="automation-settings-radio"><input type="radio" name="after-trigger" checked readOnly /> Resume the previously running script</label>
+            <label className="automation-settings-radio"><input type="radio" name="after-trigger" disabled /> Leave it paused</label>
+            <label className="automation-settings-radio"><input type="radio" name="after-trigger" disabled /> Switch to another script</label>
+            <label className="automation-settings-radio"><input type="radio" name="after-trigger" disabled /> Stop automation</label>
+            <p className="automation-settings-help">Triggers can be enabled by a script when it starts and automatically disabled when that script stops.</p>
+          </>
+        )}
+        <div className="automation-settings-footer">
+          <span>Controls are illustrative only.</span>
+          <button type="button" disabled>Save</button>
+        </div>
+      </div>
+    </main>
+  );
+}
+
 function openParserStateWindow() {
   if (!("__TAURI_INTERNALS__" in window)) {
     window.open("?window=parser-state", "iridine-parser-state", "width=1050,height=750,resizable=yes");
@@ -1729,6 +1897,9 @@ function App() {
   }
   if (windowType === "action-history") {
     return <ActionHistoryWindow />;
+  }
+  if (windowType === "automation-settings") {
+    return <AutomationSettingsWindow />;
   }
   return <ClientApp />;
 }
