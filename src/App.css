@@ -103,26 +103,105 @@ body {
 .automation-trigger-action p strong { color: #e1e9e5; }
 .automation-flow-arrow { display: block; padding-left: 8px; color: #668a7a; font-size: 10px; }
 .automation-settings-subtitle { display: block; margin-top: 3px; color: #91a19e; font-size: 10px; font-weight: 400; }
-.automation-settings-content { position: relative; min-height: 0; flex: 1; overflow: auto; padding: 18px 22px 70px; }
+.automation-settings-content { position: relative; min-height: 0; flex: 1; overflow: auto; padding: 18px 22px 70px; scrollbar-gutter: stable; }
 .automation-settings-content h2 { margin: 0 0 18px; color: #d8b37d; font-size: 17px; }
+.automation-settings-title { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; }
+.automation-settings-title h2 { margin: 0; }
+.automation-script-buttons { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; }
+.automation-script-button-separator { align-self: stretch; width: 1px; margin: 2px 3px; background: #52615f; }
+.automation-add-script-button,
+.automation-remove-script-button,
+.automation-assigned-trigger button { border: 1px solid #405052; border-radius: 3px; background: #202829; color: #a9c2bb; padding: 6px 10px; cursor: pointer; font: inherit; font-size: 11px; }
+.automation-add-script-button:hover,
+.automation-remove-script-button:hover:not(:disabled),
+.automation-assigned-trigger button:hover { border-color: #6b9991; color: #fff; }
+.automation-remove-script-button { border-color: #68443c; color: #e49a8a; }
+.automation-remove-script-button:disabled,
+.automation-add-script-button:disabled { cursor: not-allowed; opacity: .5; }
 .automation-settings-content h3 { margin: 20px 0 8px; border-bottom: 1px solid #30383b; padding-bottom: 5px; color: #c3d6d1; font-size: 12px; }
 .automation-settings-field { display: grid; grid-template-columns: 130px minmax(0, 1fr); align-items: center; gap: 10px; margin: 10px 0; color: #a9c2bb; font-size: 12px; }
 .automation-settings-field input,
 .automation-settings-field select,
 .automation-settings-condition input,
-.automation-settings-condition select { min-width: 0; border: 1px solid #405052; background: #171d1e; color: #d9e3df; padding: 7px; font: inherit; }
-.automation-settings-step { display: grid; grid-template-columns: 28px 90px minmax(0, 1fr); gap: 10px; align-items: center; border-bottom: 1px solid #293234; padding: 9px 4px; color: #a9c2bb; font-size: 12px; }
-.automation-settings-step code { color: #aed0c3; font: 13px Consolas, monospace; }
+.automation-settings-condition select,
+.automation-settings-step select,
+.automation-settings-step input { min-width: 0; border: 1px solid #405052; background: #171d1e; color: #d9e3df; padding: 7px; font: inherit; }
+.automation-settings-step-header,
+.automation-settings-step { display: grid; grid-template-columns: 64px minmax(220px, 33vw) minmax(310px, 1fr); gap: 10px; align-items: start; }
+.automation-settings-step-header { padding: 0 4px 6px; color: #8fa6a2; font-size: 10px; font-weight: 700; }
+.automation-settings-step { border-bottom: 1px solid #293234; padding: 9px 4px; color: #a9c2bb; font-size: 12px; }
+.automation-step-order-cell { display: flex; align-items: center; justify-content: center; gap: 5px; }
+.automation-step-order { padding: 7px 0; color: #91a19e; text-align: center; }
+.automation-step-remove { width: 17px; height: 17px; border: 1px solid #74454a; border-radius: 3px; background: #311d20; color: #ed888f; padding: 0; cursor: pointer; font: inherit; font-size: 15px; font-weight: 700; line-height: 14px; }
+.automation-step-remove:hover { border-color: #d56e77; background: #492327; color: #fff; }
+.automation-action-input { width: 100%; box-sizing: border-box; }
+.automation-action-loop-placeholder { color: #91a19e !important; text-align: center; cursor: default; }
+.automation-wait-editor { display: flex; min-width: 0; flex-direction: column; gap: 6px; }
+.automation-wait-editor > select { width: 100%; }
+.automation-loop-editor { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 6px; color: #a9c2bb; font-size: 11px; }
+.automation-loop-editor > select { width: auto; min-width: 58px; max-width: 88px; }
+.automation-loop-editor > input { width: 66px; box-sizing: border-box; }
+.automation-loop-editor > small { flex-basis: 100%; color: #91a19e; font-size: 10px; }
+.automation-wait-detail { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
+.automation-wait-detail > small { color: #8fa6a2; font-size: 10px; }
+.automation-wait-static { width: 100%; box-sizing: border-box; color: #91a19e !important; }
+.automation-seconds-control { display: flex; align-items: center; gap: 8px; }
+.automation-seconds-control input { width: 86px; }
+.automation-seconds-control span { color: #a9c2bb; font-size: 11px; }
+.automation-raw-wait { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.automation-raw-wait > small { grid-column: 1 / -1; }
+.automation-raw-wait > button { border: 1px solid #405052; border-radius: 3px; background: #202829; color: #a9c2bb; padding: 6px 8px; cursor: pointer; font: inherit; font-size: 10px; white-space: nowrap; }
+.automation-raw-wait > button:hover { border-color: #6b9991; color: #fff; }
 .automation-settings-help { color: #91a19e; font-size: 11px; line-height: 1.5; }
+.automation-assigned-triggers { display: flex; flex-direction: column; gap: 7px; }
+.automation-assigned-trigger { display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid #303b3d; border-radius: 3px; background: #1b2224; padding: 7px 9px; color: #c3d6d1; font-size: 12px; }
+.automation-assigned-trigger > div { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+.automation-assigned-trigger button { padding: 4px 8px; font-size: 10px; }
+.automation-disable-trigger-on-stop { display: flex; align-items: center; gap: 5px; color: #91a19e; font-size: 10px; }
+.automation-disable-trigger-on-stop input { margin: 0; accent-color: #6b9991; }
+.automation-add-trigger { display: grid; grid-template-columns: 130px minmax(0, 1fr); align-items: center; gap: 10px; margin-top: 14px; color: #a9c2bb; font-size: 12px; }
+.automation-add-trigger select { min-width: 0; border: 1px solid #405052; background: #171d1e; color: #d9e3df; padding: 7px; font: inherit; }
 .automation-settings-check,
 .automation-settings-radio { display: flex; align-items: center; gap: 8px; margin: 9px 0; color: #c3d6d1; font-size: 12px; }
 .automation-settings-check input,
 .automation-settings-radio input { accent-color: #6b9991; }
-.automation-settings-condition { display: grid; grid-template-columns: auto minmax(100px, 1fr) minmax(130px, 1fr) 70px auto; align-items: center; gap: 8px; color: #a9c2bb; font-size: 12px; }
-.automation-settings-actions { display: flex; flex-direction: column; gap: 10px; color: #c3d6d1; font-size: 13px; }
-.automation-settings-actions strong { color: #e1e9e5; }
-.automation-settings-footer { position: sticky; bottom: -70px; display: flex; justify-content: space-between; align-items: center; margin: 26px -22px -70px; border-top: 1px solid #30383b; background: #171d1e; padding: 12px 22px; color: #718583; font-size: 10px; }
-.automation-settings-footer button { border: 1px solid #405052; border-radius: 3px; background: #202829; color: #718583; padding: 6px 16px; }
+.automation-trigger-conditions { display: flex; flex-direction: column; gap: 7px; }
+.automation-trigger-condition { display: flex; flex-direction: column; gap: 6px; border: 1px solid #303b3d; border-radius: 3px; background: #1b2224; padding: 7px; }
+.automation-trigger-condition > select,
+.automation-trigger-pattern input,
+.automation-settings-condition input,
+.automation-settings-condition select,
+.automation-settings-radio-script select { min-width: 0; border: 1px solid #405052; background: #171d1e; color: #d9e3df; padding: 7px; font: inherit; }
+.automation-trigger-condition > select { align-self: flex-start; width: min(100%, 420px); box-sizing: border-box; padding: 5px 7px; font-size: 11px; }
+.automation-settings-condition { display: grid; grid-template-columns: auto minmax(100px, 1fr) minmax(130px, 1fr) 90px auto; align-items: center; gap: 8px; color: #a9c2bb; font-size: 12px; }
+.automation-trigger-pattern { display: flex; min-width: 0; flex-direction: column; gap: 4px; }
+.automation-trigger-pattern > small { color: #8fa6a2; font-size: 10px; }
+.automation-trigger-pattern.automation-raw-wait { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+.automation-trigger-pattern.automation-raw-wait > small { grid-column: 1 / -1; }
+.automation-condition-remove,
+.automation-add-condition-button { width: fit-content; border: 1px solid #405052; border-radius: 3px; background: #202829; color: #a9c2bb; padding: 6px 10px; cursor: pointer; font: inherit; font-size: 11px; }
+.automation-condition-remove:hover,
+.automation-add-condition-button:hover { border-color: #6b9991; color: #fff; }
+.automation-condition-remove { border-color: #68443c; color: #e49a8a; }
+.automation-add-condition-button { display: block; margin-top: 8px; }
+.automation-trigger-pause { border-left: 2px solid #d8b37d; margin: 4px 0 10px; padding: 8px 10px; background: #1b2224; color: #c3d6d1; font-size: 12px; }
+.automation-trigger-pause span { margin-left: 4px; }
+.automation-settings-radio-script { display: grid; grid-template-columns: auto auto minmax(180px, 1fr); }
+.automation-settings-footer { position: sticky; bottom: -70px; display: flex; align-items: center; margin: 26px -22px -70px; border-top: 1px solid #30383b; background: #171d1e; padding: 12px 22px; color: #718583; font-size: 10px; }
+.automation-settings-footer span { overflow-wrap: anywhere; }
+.automation-settings-footer-error { color: #e49a8a; }
+
+@media (max-width: 760px) {
+  .automation-settings-title { align-items: flex-start; flex-direction: column; }
+  .automation-script-buttons { justify-content: flex-start; }
+  .automation-settings-step-header,
+  .automation-settings-step { grid-template-columns: 52px minmax(150px, 1fr); }
+  .automation-settings-step-header > span:last-child { grid-column: 2; }
+  .automation-wait-editor { grid-column: 2; }
+  .automation-settings-condition { grid-template-columns: 1fr 1fr; }
+  .automation-settings-condition > span:first-child { grid-column: 1 / -1; }
+ .automation-add-trigger { grid-template-columns: 1fr; }
+}
 .sidebar-resize-handle { position: absolute; z-index: 2; top: 0; bottom: 0; left: 0; width: 7px; cursor: col-resize; background: transparent; }
 .sidebar-resize-handle:hover, .sidebar-resize-handle:active { background: #6b9991; box-shadow: 0 0 8px rgb(107 153 145 / 60%); }
 .sidebar-resize-handle-right { left: auto; right: 0; }

@@ -433,6 +433,80 @@ fn noncombat_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String>
     Ok(directory.join("noncombat.jsonl"))
 }
 
+fn automation_directory(app: &AppHandle, kind: &str) -> Result<std::path::PathBuf, String> {
+    let directory = match kind {
+        "scripts" => app
+            .path()
+            .document_dir()
+            .map_err(|error| format!("Could not locate the Documents folder: {}", error))?
+            .join("Iridine Client")
+            .join("Automation")
+            .join("Scripts"),
+        "triggers" => {
+            std::path::PathBuf::from(r"C:\Users\David\Documents\Iridine Client\Automation\Triggers")
+        }
+        _ => return Err("Automation item type must be scripts or triggers.".to_string()),
+    };
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("Could not create automation folder: {}", error))?;
+    Ok(directory)
+}
+
+fn automation_json_path(
+    app: &AppHandle,
+    kind: &str,
+    selected_path: &str,
+) -> Result<std::path::PathBuf, String> {
+    automation_directory(app, kind)?;
+    let path = std::path::PathBuf::from(selected_path);
+    if !path.is_absolute()
+        || !path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+    {
+        return Err("Automation files must use the .json extension.".to_string());
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Selected automation file has no parent folder.".to_string())?
+        .canonicalize()
+        .map_err(|error| format!("Could not resolve selected file folder: {}", error))?;
+    Ok(parent.join(
+        path.file_name()
+            .ok_or_else(|| "Selected automation file has no file name.".to_string())?,
+    ))
+}
+
+#[tauri::command]
+fn get_automation_directory(app: AppHandle, kind: String) -> Result<String, String> {
+    Ok(automation_directory(&app, &kind)?
+        .to_string_lossy()
+        .into_owned())
+}
+
+#[tauri::command]
+fn read_automation_json(app: AppHandle, kind: String, path: String) -> Result<String, String> {
+    let path = automation_json_path(&app, &kind, &path)?;
+    fs::read_to_string(path).map_err(|error| format!("Could not read automation JSON: {}", error))
+}
+
+#[tauri::command]
+fn write_automation_json(
+    app: AppHandle,
+    kind: String,
+    path: String,
+    contents: String,
+) -> Result<(), String> {
+    let path = automation_json_path(&app, &kind, &path)?;
+    let json: serde_json::Value = serde_json::from_str(&contents)
+        .map_err(|error| format!("Could not serialize automation JSON: {}", error))?;
+    let pretty_json = serde_json::to_string_pretty(&json)
+        .map_err(|error| format!("Could not format automation JSON: {}", error))?;
+    fs::write(path, pretty_json)
+        .map_err(|error| format!("Could not write automation JSON: {}", error))
+}
+
 fn is_combat_action_type(action_type: &str) -> bool {
     action_type.starts_with("combat.") || action_type.starts_with("dual_axes.")
 }
@@ -3631,6 +3705,7 @@ fn send_command(
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(ClientState {
             stream: Arc::new(Mutex::new(None)),
             connection_generation: Arc::new(AtomicU64::new(0)),
@@ -3673,6 +3748,9 @@ pub fn run() {
             get_raw_history,
             get_audit_history,
             get_action_history,
+            get_automation_directory,
+            read_automation_json,
+            write_automation_json,
             get_parser_snapshot,
             ask_local_ai,
             ensure_local_ai,

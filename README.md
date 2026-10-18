@@ -55,12 +55,26 @@ health points reported by `stats`.
 The right sidebar has **AI Assistant** and **Automation** tabs. The assistant
 is identified as **Local Running AI**. Automation currently shows a
 display-only design preview for scripts and triggers, with a separate
-Scripts and Triggers settings window. The preview uses live character fatigue
-to illustrate a trigger that pauses the currently running script and runs
-Rest and Recover once; scripts can enable associated triggers when started
-and disable them when stopped. These controls are not connected to execution
-or saving. Both sidebars can be collapsed to give the main output more room
-and expanded again with their arrow controls.
+Scripts and Triggers settings window. Script actions have editable commands
+and next-action conditions for busy text, elapsed seconds, player-screen
+patterns, raw-stream patterns, or looping a selected range of action numbers a
+specified number of additional times. Selecting a loop automatically leaves a
+following blank action row so more actions can be added after the loop. The same
+loop controls are available in trigger action lists. Scripts can be created, renamed, and assigned
+triggers with Add, Edit, and Remove controls; individual scripts and triggers
+can be imported from and exported to JSON. The default folders are
+`Documents/Iridine Client/Automation/Scripts` and
+`C:\Users\David\Documents\Iridine Client\Automation\Triggers`; settings autosave
+in the browser.
+Each script's trigger assignments include a setting to disable that trigger
+when the script is stopped; pausing a script does not imply stopping it. The
+trigger editor supports multiple character-state, busy-message, and text
+pattern scenarios, trigger action steps, and configurable post-trigger behavior.
+The preview uses live character fatigue to illustrate a trigger; scripts can
+enable associated triggers when started and optionally disable them when stopped. These
+controls remain a local design mockup and are not connected to automation
+execution. Both sidebars can be collapsed to give
+the main output more room and expanded again with their arrow controls.
 
 After entering the world from the lobby, the client automatically requests
 `stats` on the second centered `*** Login successful` banner. It waits one

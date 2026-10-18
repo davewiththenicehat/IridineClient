@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import "./App.css";
 
 type LineKind = "system" | "command" | "game" | "error";
@@ -1574,16 +1575,714 @@ function openAutomationSettingsWindow(section: "scripts" | "triggers") {
   }).catch((error) => console.error("Could not open automation settings window", error));
 }
 
+type AutomationWaitKind = "busy" | "seconds" | "screen-text" | "raw-text" | "loop";
+type AutomationStepPreview = {
+  id: number;
+  action: string;
+  waitKind: AutomationWaitKind;
+  waitValue: string;
+  loopStart?: number;
+  loopEnd?: number;
+  loopCount?: string;
+};
+type AutomationTriggerConditionKind = "busy" | "character-state" | "screen-text" | "raw-text";
+type AutomationTriggerCondition = {
+  id: number;
+  kind: AutomationTriggerConditionKind;
+  stateName: string;
+  stateOperator: "at-or-below" | "at-or-above";
+  stateValue: string;
+  value: string;
+};
+type AutomationAfterTrigger = "resume" | "switch" | "stop";
+type AutomationTriggerPreview = {
+  id: number;
+  name: string;
+  conditions: AutomationTriggerCondition[];
+  steps: AutomationStepPreview[];
+  afterTrigger: AutomationAfterTrigger;
+  switchScriptId: number | null;
+};
+type AutomationScriptPreview = {
+  id: number;
+  name: string;
+  steps: AutomationStepPreview[];
+  enabledTriggerIds: number[];
+  disableTriggerOnStopIds: number[];
+};
+type AutomationSettingsData = {
+  scripts: AutomationScriptPreview[];
+  triggers: AutomationTriggerPreview[];
+};
+type AutomationScriptInput = Omit<AutomationScriptPreview, "disableTriggerOnStopIds"> & {
+  disableTriggerOnStopIds?: number[];
+};
+type AutomationSettingsInput = {
+  scripts: AutomationScriptInput[];
+  triggers: (Pick<AutomationTriggerPreview, "id" | "name"> & Partial<Omit<AutomationTriggerPreview, "id" | "name">>)[];
+};
+
+const waitKindLabels: Record<AutomationWaitKind, string> = {
+  busy: "You are no longer busy. Appears on screen.",
+  seconds: "Seconds",
+  "screen-text": "Custom text appears on player screen.",
+  "raw-text": "Custom text appears in raw stream.",
+  loop: "Loop actions",
+};
+
+function parseAutomationWaitKind(value: string): AutomationWaitKind {
+  switch (value) {
+    case "seconds":
+    case "screen-text":
+    case "raw-text":
+    case "loop":
+      return value;
+    default:
+      return "busy";
+  }
+}
+
+const automationSettingsStorageKey = "iridine.automationSettings";
+const automationJsonFilter = [{ name: "JSON", extensions: ["json"] }];
+
+function isAutomationStep(value: unknown): value is AutomationStepPreview {
+  if (typeof value !== "object" || value === null) return false;
+  const step = value as Record<string, unknown>;
+  return typeof step.id === "number"
+    && typeof step.action === "string"
+    && ["busy", "seconds", "screen-text", "raw-text", "loop"].includes(String(step.waitKind))
+    && typeof step.waitValue === "string"
+    && (step.loopStart === undefined || typeof step.loopStart === "number")
+    && (step.loopEnd === undefined || typeof step.loopEnd === "number")
+    && (step.loopCount === undefined || typeof step.loopCount === "string");
+}
+
+function isAutomationTriggerCondition(value: unknown): value is AutomationTriggerCondition {
+  if (typeof value !== "object" || value === null) return false;
+  const condition = value as Record<string, unknown>;
+  return typeof condition.id === "number"
+    && ["busy", "character-state", "screen-text", "raw-text"].includes(String(condition.kind))
+    && typeof condition.stateName === "string"
+    && ["at-or-below", "at-or-above"].includes(String(condition.stateOperator))
+    && typeof condition.stateValue === "string"
+    && typeof condition.value === "string";
+}
+
+function isAutomationScript(value: unknown): value is AutomationScriptInput {
+  if (typeof value !== "object" || value === null) return false;
+  const script = value as Record<string, unknown>;
+  return typeof script.id === "number"
+    && typeof script.name === "string"
+    && Array.isArray(script.steps)
+    && script.steps.every(isAutomationStep)
+    && Array.isArray(script.enabledTriggerIds)
+    && script.enabledTriggerIds.every((id) => typeof id === "number")
+    && (script.disableTriggerOnStopIds === undefined
+      || (Array.isArray(script.disableTriggerOnStopIds)
+        && script.disableTriggerOnStopIds.every((id) => typeof id === "number")));
+}
+
+function isAutomationTrigger(value: unknown): value is AutomationTriggerPreview {
+  if (typeof value !== "object" || value === null) return false;
+  const trigger = value as Record<string, unknown>;
+  return typeof trigger.id === "number"
+    && typeof trigger.name === "string"
+    && Array.isArray(trigger.conditions)
+    && trigger.conditions.every(isAutomationTriggerCondition)
+    && Array.isArray(trigger.steps)
+    && trigger.steps.every(isAutomationStep)
+    && ["resume", "switch", "stop"].includes(String(trigger.afterTrigger))
+    && (typeof trigger.switchScriptId === "number" || trigger.switchScriptId === null);
+}
+
+function automationFileName(name: string, fallback: string) {
+  const cleaned = name.trim().replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").replace(/[. ]+$/g, "");
+  return `${cleaned || fallback}.json`;
+}
+
+function downloadAutomationJson(fileName: string, value: unknown) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }));
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = fileName;
+  anchor.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function chooseAutomationJsonFile(): Promise<File | null> {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".json,application/json";
+    input.addEventListener("change", () => resolve(input.files?.[0] ?? null), { once: true });
+    input.addEventListener("cancel", () => resolve(null), { once: true });
+    input.click();
+  });
+}
+
+function createDefaultAutomationSettings(): AutomationSettingsData {
+  const defaultConditions: AutomationTriggerCondition[] = [{
+    id: 1,
+    kind: "character-state",
+    stateName: "Fatigue",
+    stateOperator: "at-or-below",
+    stateValue: "15",
+    value: "",
+  }];
+  const defaultTriggerSteps: AutomationStepPreview[] = [
+    { id: 1, action: "rest", waitKind: "busy", waitValue: "" },
+    { id: 2, action: "", waitKind: "busy", waitValue: "" },
+  ];
+  return {
+    scripts: [
+      {
+        id: 1,
+        name: "Dual Axe Training",
+        steps: [
+          { id: 1, action: "lb", waitKind: "busy", waitValue: "" },
+          { id: 2, action: "st", waitKind: "busy", waitValue: "" },
+          { id: 3, action: "", waitKind: "busy", waitValue: "" },
+        ],
+        enabledTriggerIds: [1],
+        disableTriggerOnStopIds: [1],
+      },
+      {
+        id: 2,
+        name: "Rest and Recover",
+        steps: [{ id: 1, action: "", waitKind: "busy", waitValue: "" }],
+        enabledTriggerIds: [],
+        disableTriggerOnStopIds: [],
+      },
+    ],
+    triggers: [
+      {
+        id: 1,
+        name: "Recover when fatigued",
+        conditions: defaultConditions,
+        steps: defaultTriggerSteps,
+        afterTrigger: "resume",
+        switchScriptId: 2,
+      },
+      {
+        id: 2,
+        name: "Stop on health threshold",
+        conditions: [{ ...defaultConditions[0], id: 1, stateName: "Health" }],
+        steps: [{ id: 1, action: "", waitKind: "busy", waitValue: "" }],
+        afterTrigger: "resume",
+        switchScriptId: 2,
+      },
+    ],
+  };
+}
+
+function isAutomationSettingsData(value: unknown): value is AutomationSettingsInput {
+  if (typeof value !== "object" || value === null) return false;
+  const data = value as Record<string, unknown>;
+  if (!Array.isArray(data.scripts) || !Array.isArray(data.triggers)) return false;
+  const validTriggers = data.triggers.every((trigger) => {
+    if (typeof trigger !== "object" || trigger === null) return false;
+    const candidate = trigger as Record<string, unknown>;
+    if (typeof candidate.id !== "number" || typeof candidate.name !== "string") return false;
+    if (candidate.conditions !== undefined
+      && (!Array.isArray(candidate.conditions) || !candidate.conditions.every(isAutomationTriggerCondition))) return false;
+    if (candidate.steps !== undefined
+      && (!Array.isArray(candidate.steps) || !candidate.steps.every(isAutomationStep))) return false;
+    if (candidate.afterTrigger !== undefined
+      && !["resume", "switch", "stop"].includes(String(candidate.afterTrigger))) return false;
+    if (candidate.switchScriptId !== undefined && candidate.switchScriptId !== null
+      && typeof candidate.switchScriptId !== "number") return false;
+    return true;
+  });
+  const validScripts = data.scripts.every((script) => {
+    if (typeof script !== "object" || script === null) return false;
+    const candidate = script as Record<string, unknown>;
+    if (typeof candidate.id !== "number" || typeof candidate.name !== "string"
+      || !Array.isArray(candidate.steps) || !Array.isArray(candidate.enabledTriggerIds)
+      || !candidate.enabledTriggerIds.every((id) => typeof id === "number")) return false;
+    if (candidate.disableTriggerOnStopIds !== undefined
+      && (!Array.isArray(candidate.disableTriggerOnStopIds)
+        || !candidate.disableTriggerOnStopIds.every((id) => typeof id === "number"))) return false;
+    return candidate.steps.every(isAutomationStep);
+  });
+  return validTriggers && validScripts;
+}
+
+function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationSettingsData {
+  return {
+    ...data,
+    scripts: data.scripts.map((script) => ({
+      ...script,
+      disableTriggerOnStopIds: script.disableTriggerOnStopIds
+        ?? [...script.enabledTriggerIds],
+    })),
+    triggers: data.triggers.map((trigger) => {
+      return {
+        ...trigger,
+        conditions: trigger.conditions ?? [{
+          id: 1,
+          kind: "character-state",
+          stateName: "Fatigue",
+          stateOperator: "at-or-below",
+          stateValue: "15",
+          value: "",
+        }],
+        steps: trigger.steps ?? [
+          { id: 1, action: "rest", waitKind: "busy", waitValue: "" },
+          { id: 2, action: "", waitKind: "busy", waitValue: "" },
+        ],
+        afterTrigger: trigger.afterTrigger ?? "resume",
+        switchScriptId: trigger.switchScriptId ?? data.scripts[1]?.id ?? data.scripts[0]?.id ?? null,
+      };
+    }),
+  };
+}
+
+function removeAutomationStep(steps: AutomationStepPreview[], removeIndex: number): AutomationStepPreview[] {
+  const remaining = steps.filter((_, index) => index !== removeIndex);
+  const oldIdsToNewIds = new Map(remaining.map((step, index) => [step.id, index + 1]));
+  const compacted = remaining.map((step, index) => ({ ...step, id: index + 1 }));
+  const lastStep = compacted[compacted.length - 1];
+  if (!lastStep || lastStep.action.trim() || lastStep.waitKind === "loop") {
+    compacted.push({
+      id: compacted.length + 1,
+      action: "",
+      waitKind: "busy",
+      waitValue: "",
+    });
+  }
+
+  return compacted.map((step, index) => {
+    if (step.waitKind !== "loop") return step;
+    const actionNumbers = compacted
+      .slice(0, index + 1)
+      .filter((candidate) => candidate.waitKind !== "loop" && candidate.action.trim())
+      .map((candidate) => candidate.id);
+    const oldStep = remaining[index];
+    const mappedStart = oldStep?.loopStart === undefined ? undefined : oldIdsToNewIds.get(oldStep.loopStart);
+    const loopStart = mappedStart !== undefined && actionNumbers.includes(mappedStart)
+      ? mappedStart
+      : actionNumbers[0];
+    const endOptions = loopStart === undefined ? [] : actionNumbers.filter((number) => number >= loopStart);
+    const mappedEnd = oldStep?.loopEnd === undefined ? undefined : oldIdsToNewIds.get(oldStep.loopEnd);
+    const loopEnd = mappedEnd !== undefined && endOptions.includes(mappedEnd)
+      ? mappedEnd
+      : endOptions[endOptions.length - 1];
+    return { ...step, loopStart, loopEnd };
+  });
+}
+
+function loadAutomationSettings(): { data: AutomationSettingsData; error: string | null } {
+  try {
+    const saved = localStorage.getItem(automationSettingsStorageKey);
+    if (!saved) return { data: createDefaultAutomationSettings(), error: null };
+    const parsed: unknown = JSON.parse(saved);
+    if (isAutomationSettingsData(parsed)) return { data: normalizeAutomationSettings(parsed), error: null };
+    return { data: createDefaultAutomationSettings(), error: "Saved settings were invalid; default settings were loaded." };
+  } catch (error) {
+    console.error("Could not load automation settings", error);
+    return { data: createDefaultAutomationSettings(), error: "Saved settings could not be loaded; default settings were loaded." };
+  }
+}
+
+function AutomationWaitEditor({
+  step,
+  actionNumbers,
+  onChange,
+}: {
+  step: AutomationStepPreview;
+  actionNumbers: number[];
+  onChange: (updated: AutomationStepPreview) => void;
+}) {
+  const loopStart = step.loopStart !== undefined && actionNumbers.includes(step.loopStart)
+    ? step.loopStart
+    : actionNumbers[0];
+  const loopEndOptions = loopStart === undefined ? [] : actionNumbers.filter((number) => number >= loopStart);
+  const loopEnd = step.loopEnd !== undefined && loopEndOptions.includes(step.loopEnd)
+    ? step.loopEnd
+    : loopEndOptions[loopEndOptions.length - 1];
+
+  return (
+    <div className="automation-wait-editor">
+      <select
+        aria-label={`Go to next action after action ${step.id}`}
+        value={step.waitKind}
+        onChange={(event) => {
+          const waitKind = parseAutomationWaitKind(event.target.value);
+          onChange({
+            ...step,
+            waitKind,
+            ...(waitKind === "loop" ? { action: "" } : {}),
+            ...(waitKind === "loop" ? {
+              loopStart: actionNumbers[0],
+              loopEnd: actionNumbers.filter((number) => number >= (actionNumbers[0] ?? 0)).pop(),
+              loopCount: step.loopCount ?? "1",
+            } : {}),
+          });
+        }}
+      >
+        {(Object.keys(waitKindLabels) as AutomationWaitKind[]).map((kind) => (
+          <option key={kind} value={kind}>{waitKindLabels[kind]}</option>
+        ))}
+      </select>
+      {step.waitKind === "seconds" && (
+        <div className="automation-wait-detail">
+          <div className="automation-seconds-control">
+            <input
+              type="number"
+              min="0"
+              step="1"
+              value={step.waitValue}
+              onChange={(event) => onChange({ ...step, waitValue: event.target.value })}
+              aria-label="Number of seconds"
+            />
+            <span>seconds</span>
+          </div>
+        </div>
+      )}
+      {step.waitKind === "screen-text" && (
+        <div className="automation-wait-detail">
+          <input
+            value={step.waitValue}
+            onChange={(event) => onChange({ ...step, waitValue: event.target.value })}
+            placeholder="Enter text or regex pattern"
+            aria-label="Screen text or regex pattern"
+          />
+          <small>appears on player screen.</small>
+        </div>
+      )}
+      {step.waitKind === "raw-text" && (
+        <div className="automation-wait-detail automation-raw-wait">
+          <input
+            value={step.waitValue}
+            onChange={(event) => onChange({ ...step, waitValue: event.target.value })}
+            placeholder="Enter text or regex pattern"
+            aria-label="Raw stream text or regex pattern"
+          />
+          <button type="button" onClick={openRawStreamWindow}>Raw Stream Window</button>
+          <small>appears in raw stream.</small>
+        </div>
+      )}
+      {step.waitKind === "loop" && (
+        <div className="automation-loop-editor">
+          <strong>Loop actions:</strong>
+          <select
+            aria-label={`Loop start action for action ${step.id}`}
+            value={loopStart ?? ""}
+            disabled={actionNumbers.length === 0}
+            onChange={(event) => {
+              const start = Number(event.target.value);
+              onChange({
+                ...step,
+                loopStart: start,
+                loopEnd: actionNumbers.filter((number) => number >= start).pop(),
+              });
+            }}
+          >
+            {actionNumbers.map((number) => <option key={number} value={number}>{number}</option>)}
+          </select>
+          <span>through</span>
+          <select
+            aria-label={`Loop end action for action ${step.id}`}
+            value={loopEnd ?? ""}
+            disabled={loopEndOptions.length === 0}
+            onChange={(event) => onChange({ ...step, loopEnd: Number(event.target.value) })}
+          >
+            {loopEndOptions.map((number) => <option key={number} value={number}>{number}</option>)}
+          </select>
+          <span>,</span>
+          <input
+            type="number"
+            min="1"
+            step="1"
+            aria-label={`Additional loop count for action ${step.id}`}
+            value={step.loopCount ?? "1"}
+            onChange={(event) => onChange({ ...step, loopCount: event.target.value })}
+          />
+          <span>more times.</span>
+          {actionNumbers.length === 0 && <small>Enter an action before this loop to select a loop range.</small>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AutomationSettingsWindow() {
   const section = new URLSearchParams(window.location.search).get("section") === "triggers" ? "triggers" : "scripts";
   const [tab, setTab] = useState<"scripts" | "triggers">(section);
+  const [initialSettings] = useState(loadAutomationSettings);
+  const [settings, setSettings] = useState(initialSettings.data);
+  const [saveError, setSaveError] = useState(initialSettings.error);
+  const [selectedScriptId, setSelectedScriptId] = useState(settings.scripts[0]?.id ?? 0);
+  const [selectedTriggerId, setSelectedTriggerId] = useState(1);
+  const [triggerToAddId, setTriggerToAddId] = useState("");
+  const selectedScript = settings.scripts.find((script) => script.id === selectedScriptId) ?? settings.scripts[0];
+  const selectedTrigger = settings.triggers.find((trigger) => trigger.id === selectedTriggerId) ?? settings.triggers[0];
+  const triggerHasBusyCondition = selectedTrigger?.conditions.some((condition) => condition.kind === "busy") ?? false;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(automationSettingsStorageKey, JSON.stringify(settings));
+      setSaveError(null);
+    } catch (error) {
+      console.error("Could not autosave automation settings", error);
+      setSaveError("Changes could not be autosaved in this browser.");
+    }
+  }, [settings]);
+
+  function updateSelectedScript(update: (script: AutomationScriptPreview) => AutomationScriptPreview) {
+    if (!selectedScript) return;
+    setSettings((current) => ({
+      ...current,
+      scripts: current.scripts.map((script) => script.id === selectedScript.id ? update(script) : script),
+    }));
+  }
+
+  function updateStep(index: number, updated: AutomationStepPreview) {
+    updateSelectedScript((script) => {
+      const steps = script.steps.map((step, stepIndex) => stepIndex === index ? updated : step);
+      if (updated.waitKind === "loop" && index === script.steps.length - 1) {
+        steps.push({ id: Math.max(0, ...script.steps.map((step) => step.id)) + 1, action: "", waitKind: "busy", waitValue: "" });
+      }
+      return { ...script, steps };
+    });
+  }
+
+  function removeScriptStep(index: number) {
+    updateSelectedScript((script) => ({
+      ...script,
+      steps: removeAutomationStep(script.steps, index),
+    }));
+  }
+
+  function updateStepAction(index: number, action: string) {
+    updateSelectedScript((script) => {
+      const updated = script.steps.map((step, stepIndex) => stepIndex === index ? { ...step, action } : step);
+      if (index === script.steps.length - 1 && action.trim()) {
+        updated.push({ id: Math.max(0, ...script.steps.map((step) => step.id)) + 1, action: "", waitKind: "busy", waitValue: "" });
+      }
+      return { ...script, steps: updated };
+    });
+  }
+
+  function addTrigger() {
+    const id = Math.max(0, ...settings.triggers.map((trigger) => trigger.id)) + 1;
+    const trigger: AutomationTriggerPreview = {
+      id,
+      name: `New trigger ${id}`,
+      conditions: [{ id: 1, kind: "busy", stateName: "Fatigue", stateOperator: "at-or-below", stateValue: "15", value: "" }],
+      steps: [{ id: 1, action: "", waitKind: "busy", waitValue: "" }],
+      afterTrigger: "resume",
+      switchScriptId: settings.scripts[0]?.id ?? null,
+    };
+    setSettings((current) => ({ ...current, triggers: [...current.triggers, trigger] }));
+    setSelectedTriggerId(id);
+    setTab("triggers");
+  }
+
+  function removeTrigger() {
+    if (!selectedTrigger) return;
+    const confirmed = window.confirm(`Remove the trigger "${selectedTrigger.name || "Untitled trigger"}"? It will also be removed from scripts that enable it.`);
+    if (!confirmed) return;
+    const remainingTriggers = settings.triggers.filter((trigger) => trigger.id !== selectedTrigger.id);
+    const selectedIndex = settings.triggers.findIndex((trigger) => trigger.id === selectedTrigger.id);
+    const nextTrigger = remainingTriggers[Math.min(selectedIndex, remainingTriggers.length - 1)];
+    setSettings((current) => ({
+      ...current,
+      triggers: current.triggers.filter((trigger) => trigger.id !== selectedTrigger.id),
+      scripts: current.scripts.map((script) => ({
+        ...script,
+        enabledTriggerIds: script.enabledTriggerIds.filter((id) => id !== selectedTrigger.id),
+        disableTriggerOnStopIds: script.disableTriggerOnStopIds.filter((id) => id !== selectedTrigger.id),
+      })),
+    }));
+    setSelectedTriggerId(nextTrigger?.id ?? 0);
+  }
+
+  function updateSelectedTrigger(update: (trigger: AutomationTriggerPreview) => AutomationTriggerPreview) {
+    if (!selectedTrigger) return;
+    setSettings((current) => ({
+      ...current,
+      triggers: current.triggers.map((trigger) => trigger.id === selectedTrigger.id ? update(trigger) : trigger),
+    }));
+  }
+
+  async function exportAutomationItem(kind: "scripts" | "triggers") {
+    const item = kind === "scripts" ? selectedScript : selectedTrigger;
+    if (!item) return;
+    const fileName = automationFileName(item.name, kind === "scripts" ? "script" : "trigger");
+    try {
+      if (!("__TAURI_INTERNALS__" in window)) {
+        downloadAutomationJson(fileName, item);
+        setSaveError(null);
+        return;
+      }
+      const directory = await invoke<string>("get_automation_directory", { kind });
+      const separator = directory.includes("\\") ? "\\" : "/";
+      const path = await saveFileDialog({
+        defaultPath: `${directory}${separator}${fileName}`,
+        filters: automationJsonFilter,
+      });
+      if (!path) return;
+      await invoke("write_automation_json", { kind, path, contents: JSON.stringify(item, null, 2) });
+      setSaveError(null);
+    } catch (error) {
+      console.error(`Could not export automation ${kind.slice(0, -1)}`, error);
+      setSaveError(`Could not export ${kind.slice(0, -1)}: ${String(error)}`);
+    }
+  }
+
+  async function importAutomationItem(kind: "scripts" | "triggers") {
+    try {
+      let jsonText: string | null = null;
+      if (!("__TAURI_INTERNALS__" in window)) {
+        const file = await chooseAutomationJsonFile();
+        if (!file) return;
+        jsonText = await file.text();
+      } else {
+        const directory = await invoke<string>("get_automation_directory", { kind });
+        const path = await openFileDialog({
+          defaultPath: directory,
+          multiple: false,
+          directory: false,
+          filters: automationJsonFilter,
+        });
+        if (typeof path !== "string") return;
+        jsonText = await invoke<string>("read_automation_json", { kind, path });
+      }
+      const imported: unknown = JSON.parse(jsonText);
+      if (kind === "scripts") {
+        if (!isAutomationScript(imported)) throw new Error("The selected JSON is not a valid script.");
+        const id = Math.max(0, ...settings.scripts.map((script) => script.id)) + 1;
+        const validTriggerIds = new Set(settings.triggers.map((trigger) => trigger.id));
+        const script = {
+          ...imported,
+          id,
+          enabledTriggerIds: imported.enabledTriggerIds.filter((triggerId) => validTriggerIds.has(triggerId)),
+          disableTriggerOnStopIds: (imported.disableTriggerOnStopIds ?? imported.enabledTriggerIds)
+            .filter((triggerId) => validTriggerIds.has(triggerId)),
+        };
+        setSettings((current) => ({ ...current, scripts: [...current.scripts, script] }));
+        setSelectedScriptId(id);
+      } else {
+        if (!isAutomationTrigger(imported)) throw new Error("The selected JSON is not a valid trigger.");
+        const id = Math.max(0, ...settings.triggers.map((trigger) => trigger.id)) + 1;
+        const validScriptIds = new Set(settings.scripts.map((script) => script.id));
+        const trigger: AutomationTriggerPreview = {
+          ...imported,
+          id,
+          switchScriptId: imported.switchScriptId !== null && validScriptIds.has(imported.switchScriptId)
+            ? imported.switchScriptId
+            : settings.scripts[1]?.id ?? settings.scripts[0]?.id ?? null,
+        };
+        setSettings((current) => ({ ...current, triggers: [...current.triggers, trigger] }));
+        setSelectedTriggerId(id);
+      }
+      setSaveError(null);
+    } catch (error) {
+      console.error(`Could not import automation ${kind.slice(0, -1)}`, error);
+      setSaveError(`Could not import ${kind.slice(0, -1)}: ${String(error)}`);
+    }
+  }
+
+  function addTriggerCondition() {
+    updateSelectedTrigger((trigger) => ({
+      ...trigger,
+      conditions: [...trigger.conditions, {
+        id: Math.max(0, ...trigger.conditions.map((condition) => condition.id)) + 1,
+        kind: trigger.conditions.some((condition) => condition.kind === "busy") ? "character-state" : "busy",
+        stateName: "Fatigue",
+        stateOperator: "at-or-below",
+        stateValue: "15",
+        value: "",
+      }],
+    }));
+  }
+
+  function removeTriggerCondition(conditionId: number) {
+    updateSelectedTrigger((trigger) => ({
+      ...trigger,
+      conditions: trigger.conditions.filter((condition) => condition.id !== conditionId),
+    }));
+  }
+
+  function updateTriggerStep(index: number, updated: AutomationStepPreview) {
+    updateSelectedTrigger((trigger) => ({
+      ...trigger,
+      steps: (() => {
+        const steps = trigger.steps.map((step, stepIndex) => stepIndex === index ? updated : step);
+        if (updated.waitKind === "loop" && index === trigger.steps.length - 1) {
+          steps.push({ id: Math.max(0, ...trigger.steps.map((step) => step.id)) + 1, action: "", waitKind: "busy", waitValue: "" });
+        }
+        return steps;
+      })(),
+    }));
+  }
+
+  function removeTriggerStep(index: number) {
+    updateSelectedTrigger((trigger) => ({
+      ...trigger,
+      steps: removeAutomationStep(trigger.steps, index),
+    }));
+  }
+
+  function updateTriggerStepAction(index: number, action: string) {
+    updateSelectedTrigger((trigger) => {
+      const steps = trigger.steps.map((step, stepIndex) => stepIndex === index ? { ...step, action } : step);
+      if (index === trigger.steps.length - 1 && action.trim()) {
+        steps.push({ id: Math.max(0, ...trigger.steps.map((step) => step.id)) + 1, action: "", waitKind: "busy", waitValue: "" });
+      }
+      return { ...trigger, steps };
+    });
+  }
+
+  function addTriggerToScript(triggerId: number) {
+    updateSelectedScript((script) => script.enabledTriggerIds.includes(triggerId)
+      ? script
+      : {
+        ...script,
+        enabledTriggerIds: [...script.enabledTriggerIds, triggerId],
+        disableTriggerOnStopIds: [...script.disableTriggerOnStopIds, triggerId],
+      });
+    setTriggerToAddId("");
+  }
+
+  function addScript() {
+    const id = Math.max(0, ...settings.scripts.map((script) => script.id)) + 1;
+    const script: AutomationScriptPreview = {
+      id,
+      name: "",
+      steps: [{ id: 1, action: "", waitKind: "busy", waitValue: "" }],
+      enabledTriggerIds: [],
+      disableTriggerOnStopIds: [],
+    };
+    setSettings((current) => ({ ...current, scripts: [...current.scripts, script] }));
+    setSelectedScriptId(id);
+  }
+
+  function removeSelectedScript() {
+    if (!selectedScript) return;
+    const confirmed = window.confirm(`Remove the script "${selectedScript.name || "Untitled script"}"? This cannot be undone.`);
+    if (!confirmed) return;
+
+    const selectedIndex = settings.scripts.findIndex((script) => script.id === selectedScript.id);
+    const remainingScripts = settings.scripts.filter((script) => script.id !== selectedScript.id);
+    const nextScript = remainingScripts[Math.min(selectedIndex, remainingScripts.length - 1)];
+    setSettings((current) => ({
+      ...current,
+      scripts: current.scripts.filter((script) => script.id !== selectedScript.id),
+      triggers: current.triggers.map((trigger) => trigger.switchScriptId === selectedScript.id
+        ? { ...trigger, switchScriptId: nextScript?.id ?? null }
+        : trigger),
+    }));
+    setSelectedScriptId(nextScript?.id ?? 0);
+  }
 
   return (
     <main className="raw-window-page automation-settings-window">
       <header className="raw-window-header">
         <div>
           <div>Scripts and Triggers</div>
-          <small className="automation-settings-subtitle">Display-only design preview · Settings are not saved</small>
+          <small className="automation-settings-subtitle">Display-only design preview · Changes autosave in this browser</small>
         </div>
       </header>
       <nav className="parser-tabs">
@@ -1593,64 +2292,377 @@ function AutomationSettingsWindow() {
       <div className="automation-settings-content">
         {tab === "scripts" ? (
           <>
-            <h2>Script settings</h2>
+            <div className="automation-settings-title">
+              <h2>Script settings</h2>
+              <div className="automation-script-buttons">
+                <button type="button" className="automation-add-script-button" onClick={addScript}>Add Script</button>
+                <button
+                  type="button"
+                  className="automation-remove-script-button"
+                  onClick={removeSelectedScript}
+                  disabled={!selectedScript}
+                >Remove Script</button>
+                <span className="automation-script-button-separator" aria-hidden="true" />
+                <button type="button" className="automation-add-script-button" onClick={() => void importAutomationItem("scripts")}>Import Script</button>
+                <button type="button" className="automation-add-script-button" disabled={!selectedScript} onClick={() => void exportAutomationItem("scripts")}>Export Script</button>
+              </div>
+            </div>
             <label className="automation-settings-field">
               Script
-              <select value="dual-axe-training" disabled>
-                <option value="dual-axe-training">Dual Axe Training</option>
-                <option value="rest-and-recover">Rest and Recover</option>
+              <select
+                value={selectedScript?.id ?? ""}
+                disabled={!selectedScript}
+                onChange={(event) => setSelectedScriptId(Number(event.target.value))}
+              >
+                {settings.scripts.map((script) => <option key={script.id} value={script.id}>{script.name || "Untitled script"}</option>)}
+                {!selectedScript && <option value="">No scripts</option>}
               </select>
             </label>
             <label className="automation-settings-field">
               Name
-              <input value="Dual Axe Training" readOnly />
+              <input
+                value={selectedScript?.name ?? ""}
+                disabled={!selectedScript}
+                onChange={(event) => updateSelectedScript((script) => ({ ...script, name: event.target.value }))}
+              />
             </label>
-            <h3>Script steps</h3>
-            <div className="automation-settings-step"><span>1</span><code>lb</code><span>Wait until no longer busy</span></div>
-            <div className="automation-settings-step"><span>2</span><code>st</code><span>Wait until no longer busy</span></div>
-            <button type="button" className="automation-add-button" disabled>+ Add step</button>
-            <h3>Triggers controlled by this script</h3>
-            <p className="automation-settings-help">When this script starts, its selected triggers are enabled. When it stops, the triggers it enabled are disabled.</p>
-            <label className="automation-settings-check"><input type="checkbox" checked readOnly /> Recover when fatigued</label>
-            <label className="automation-settings-check"><input type="checkbox" disabled /> Stop on health threshold</label>
+            <h3>Script Actions</h3>
+            {selectedScript ? (
+              <>
+                <div className="automation-settings-step-header">
+                  <span>Order</span>
+                  <span>action</span>
+                  <span>Go to next action after</span>
+                </div>
+                <div className="automation-settings-steps">
+                  {selectedScript.steps.map((step, index) => (
+                    <div className="automation-settings-step" key={step.id}>
+                      <div className="automation-step-order-cell">
+                        <span className="automation-step-order">{step.id}</span>
+                        {(step.action.trim() || step.waitKind === "loop") && (
+                          <button
+                            type="button"
+                            className="automation-step-remove"
+                            aria-label={`Remove action ${step.id}`}
+                            title={`Remove action ${step.id}`}
+                            onClick={() => removeScriptStep(index)}
+                          >×</button>
+                        )}
+                      </div>
+                      {step.waitKind === "loop" ? (
+                        <input className="automation-action-input automation-action-loop-placeholder" value="-" readOnly aria-label={`Action ${step.id}: loop`} />
+                      ) : (
+                        <input
+                          className="automation-action-input"
+                          value={step.action}
+                          onChange={(event) => updateStepAction(index, event.target.value)}
+                          aria-label={`Action ${step.id}`}
+                          placeholder={step.action.trim() ? "" : "Next action"}
+                        />
+                      )}
+                      <AutomationWaitEditor
+                        step={step}
+                        actionNumbers={selectedScript.steps
+                          .filter((candidate) => candidate.id <= step.id && candidate.action.trim())
+                          .map((candidate) => candidate.id)}
+                        onChange={(updated) => updateStep(index, updated)}
+                      />
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : <p className="automation-settings-help">No scripts yet. Select Add Script to create one.</p>}
+            <h3>Triggers enabled when this script starts</h3>
+            <p className="automation-settings-help">Selected triggers are enabled when this script starts and disabled when it stops.</p>
+            <div className="automation-assigned-triggers">
+              {(selectedScript?.enabledTriggerIds ?? []).map((triggerId) => {
+                const trigger = settings.triggers.find((item) => item.id === triggerId);
+                if (!trigger) return null;
+                return (
+                  <div className="automation-assigned-trigger" key={trigger.id}>
+                    <span>{trigger.name}</span>
+                    <div>
+                      <label className="automation-disable-trigger-on-stop">
+                        <input
+                          type="checkbox"
+                          checked={selectedScript?.disableTriggerOnStopIds.includes(trigger.id) ?? false}
+                          onChange={(event) => updateSelectedScript((script) => ({
+                            ...script,
+                            disableTriggerOnStopIds: event.target.checked
+                              ? [...script.disableTriggerOnStopIds, trigger.id]
+                              : script.disableTriggerOnStopIds.filter((id) => id !== trigger.id),
+                          }))}
+                        />
+                        Disable trigger when script is stopped.
+                      </label>
+                      <button type="button" onClick={() => {
+                        setSelectedTriggerId(trigger.id);
+                        setTab("triggers");
+                      }}>Edit</button>
+                      <button type="button" onClick={() => updateSelectedScript((script) => ({
+                        ...script,
+                        enabledTriggerIds: script.enabledTriggerIds.filter((id) => id !== trigger.id),
+                        disableTriggerOnStopIds: script.disableTriggerOnStopIds.filter((id) => id !== trigger.id),
+                      }))}>Remove</button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            <label className="automation-add-trigger">
+              <span>Add trigger</span>
+              <select
+                aria-label="Select a trigger to add"
+                value={triggerToAddId}
+                disabled={!selectedScript}
+                onChange={(event) => {
+                  const triggerId = Number(event.target.value);
+                  if (triggerId) addTriggerToScript(triggerId);
+                }}
+              >
+                <option value="">Select a trigger...</option>
+                {settings.triggers
+                  .filter((trigger) => !selectedScript?.enabledTriggerIds.includes(trigger.id))
+                  .map((trigger) => <option key={trigger.id} value={trigger.id}>{trigger.name}</option>)}
+              </select>
+            </label>
           </>
         ) : (
           <>
-            <h2>Trigger settings</h2>
+            <div className="automation-settings-title">
+              <h2>Trigger settings</h2>
+              <div className="automation-script-buttons">
+                <button type="button" className="automation-add-script-button" onClick={addTrigger}>Add Trigger</button>
+                <button
+                  type="button"
+                  className="automation-remove-script-button"
+                  onClick={removeTrigger}
+                  disabled={!selectedTrigger}
+                >Remove Trigger</button>
+                <span className="automation-script-button-separator" aria-hidden="true" />
+                <button type="button" className="automation-add-script-button" onClick={() => void importAutomationItem("triggers")}>Import Trigger</button>
+                <button type="button" className="automation-add-script-button" disabled={!selectedTrigger} onClick={() => void exportAutomationItem("triggers")}>Export Trigger</button>
+              </div>
+            </div>
             <label className="automation-settings-field">
               Trigger
-              <select value="recover-when-fatigued" disabled>
-                <option value="recover-when-fatigued">Recover when fatigued</option>
+              <select
+                value={selectedTrigger?.id ?? ""}
+                disabled={!selectedTrigger}
+                onChange={(event) => setSelectedTriggerId(Number(event.target.value))}
+              >
+                {settings.triggers.map((trigger) => <option key={trigger.id} value={trigger.id}>{trigger.name}</option>)}
+                {!selectedTrigger && <option value="">No triggers</option>}
               </select>
             </label>
-            <label className="automation-settings-field">
-              Name
-              <input value="Recover when fatigued" readOnly />
-            </label>
-            <h3>Condition</h3>
-            <div className="automation-settings-condition">
-              <span>Character state</span>
-              <select value="fatigue" disabled><option value="fatigue">Fatigue</option></select>
-              <select value="at-or-below" disabled><option value="at-or-below">is at or below</option></select>
-              <input value="15" readOnly aria-label="Fatigue threshold" />
-              <span>%</span>
-            </div>
-            <h3>When condition is met</h3>
-            <ol className="automation-settings-actions">
-              <li>Pause the currently running script</li>
-              <li>Run <strong>Rest and Recover</strong> script once</li>
-            </ol>
-            <h3>After the triggered script finishes</h3>
-            <label className="automation-settings-radio"><input type="radio" name="after-trigger" checked readOnly /> Resume the previously running script</label>
-            <label className="automation-settings-radio"><input type="radio" name="after-trigger" disabled /> Leave it paused</label>
-            <label className="automation-settings-radio"><input type="radio" name="after-trigger" disabled /> Switch to another script</label>
-            <label className="automation-settings-radio"><input type="radio" name="after-trigger" disabled /> Stop automation</label>
+            {selectedTrigger && (
+              <>
+                <label className="automation-settings-field">
+                  Name
+                  <input
+                    value={selectedTrigger.name}
+                    onChange={(event) => updateSelectedTrigger((trigger) => ({ ...trigger, name: event.target.value }))}
+                  />
+                </label>
+                <h3>Runs when</h3>
+                <div className="automation-trigger-conditions">
+                  {selectedTrigger.conditions.map((condition, conditionIndex) => (
+                    <div className="automation-trigger-condition" key={condition.id}>
+                      <select
+                        aria-label={`Trigger condition ${condition.id}`}
+                        value={condition.kind}
+                        onChange={(event) => updateSelectedTrigger((trigger) => ({
+                          ...trigger,
+                          conditions: trigger.conditions.map((item) => item.id === condition.id
+                            ? { ...item, kind: event.target.value as AutomationTriggerConditionKind }
+                            : item),
+                        }))}
+                      >
+                        <option value="busy" disabled={triggerHasBusyCondition && condition.kind !== "busy"}>
+                          You are no longer busy. Appears on screen.
+                        </option>
+                        <option value="character-state">Character state</option>
+                        <option value="screen-text">Custom text appears on player screen</option>
+                        <option value="raw-text">Custom text appears in raw stream.</option>
+                      </select>
+                      {condition.kind === "character-state" && (
+                        <div className="automation-settings-condition">
+                          <span>Character state</span>
+                          <select
+                            aria-label="Character state"
+                            value={condition.stateName}
+                            onChange={(event) => updateSelectedTrigger((trigger) => ({
+                              ...trigger,
+                              conditions: trigger.conditions.map((item) => item.id === condition.id ? { ...item, stateName: event.target.value } : item),
+                            }))}
+                          >
+                            <option>Fatigue</option>
+                            <option>Health</option>
+                            <option>Load</option>
+                            <option>Satiation</option>
+                          </select>
+                          <select
+                            aria-label="Character state comparison"
+                            value={condition.stateOperator}
+                            onChange={(event) => updateSelectedTrigger((trigger) => ({
+                              ...trigger,
+                              conditions: trigger.conditions.map((item) => item.id === condition.id
+                                ? { ...item, stateOperator: event.target.value as AutomationTriggerCondition["stateOperator"] }
+                                : item),
+                            }))}
+                          >
+                            <option value="at-or-below">is at or below</option>
+                            <option value="at-or-above">is at or above</option>
+                          </select>
+                          <input
+                            type="number"
+                            value={condition.stateValue}
+                            aria-label="Character state threshold"
+                            onChange={(event) => updateSelectedTrigger((trigger) => ({
+                              ...trigger,
+                              conditions: trigger.conditions.map((item) => item.id === condition.id ? { ...item, stateValue: event.target.value } : item),
+                            }))}
+                          />
+                          <span>{condition.stateName === "Fatigue" || condition.stateName === "Health" ? "%" : ""}</span>
+                        </div>
+                      )}
+                      {condition.kind === "screen-text" && (
+                        <div className="automation-trigger-pattern">
+                          <input
+                            value={condition.value}
+                            onChange={(event) => updateSelectedTrigger((trigger) => ({
+                              ...trigger,
+                              conditions: trigger.conditions.map((item) => item.id === condition.id ? { ...item, value: event.target.value } : item),
+                            }))}
+                            placeholder="Enter text or regex pattern"
+                            aria-label="Screen text or regex pattern"
+                          />
+                          <small>appears on player screen.</small>
+                        </div>
+                      )}
+                      {condition.kind === "raw-text" && (
+                        <div className="automation-trigger-pattern automation-raw-wait">
+                          <input
+                            value={condition.value}
+                            onChange={(event) => updateSelectedTrigger((trigger) => ({
+                              ...trigger,
+                              conditions: trigger.conditions.map((item) => item.id === condition.id ? { ...item, value: event.target.value } : item),
+                            }))}
+                            placeholder="Enter text or regex pattern"
+                            aria-label="Raw stream text or regex pattern"
+                          />
+                          <button type="button" onClick={openRawStreamWindow}>Raw Stream Window</button>
+                          <small>appears in raw stream.</small>
+                        </div>
+                      )}
+                      {conditionIndex > 0 && (
+                        <button
+                          type="button"
+                          className="automation-condition-remove"
+                          onClick={() => removeTriggerCondition(condition.id)}
+                        >Remove Trigger Condition</button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <button type="button" className="automation-add-condition-button" onClick={addTriggerCondition}>Add Trigger Condition</button>
+                <p className="automation-settings-help">The trigger occurs when any listed scenario matches.</p>
+                <h3>When the condition is met</h3>
+                <div className="automation-trigger-pause">
+                  <strong>Pause the currently running script</strong>
+                  <span>and run these actions:</span>
+                </div>
+                <div className="automation-settings-step-header">
+                  <span>Order</span>
+                  <span>action</span>
+                  <span>Go to next action after</span>
+                </div>
+                <div className="automation-settings-steps">
+                  {selectedTrigger.steps.map((step, index) => (
+                    <div className="automation-settings-step" key={step.id}>
+                      <div className="automation-step-order-cell">
+                        <span className="automation-step-order">{step.id}</span>
+                        {(step.action.trim() || step.waitKind === "loop") && (
+                          <button
+                            type="button"
+                            className="automation-step-remove"
+                            aria-label={`Remove trigger action ${step.id}`}
+                            title={`Remove trigger action ${step.id}`}
+                            onClick={() => removeTriggerStep(index)}
+                          >×</button>
+                        )}
+                      </div>
+                      {step.waitKind === "loop" ? (
+                        <input className="automation-action-input automation-action-loop-placeholder" value="-" readOnly aria-label={`Trigger action ${step.id}: loop`} />
+                      ) : (
+                        <input
+                          className="automation-action-input"
+                          value={step.action}
+                          onChange={(event) => updateTriggerStepAction(index, event.target.value)}
+                          aria-label={`Trigger action ${step.id}`}
+                          placeholder={step.action.trim() ? "" : "Next action"}
+                        />
+                      )}
+                      <AutomationWaitEditor
+                        step={step}
+                        actionNumbers={selectedTrigger.steps
+                          .filter((candidate) => candidate.id <= step.id && candidate.action.trim())
+                          .map((candidate) => candidate.id)}
+                        onChange={(updated) => updateTriggerStep(index, updated)}
+                      />
+                    </div>
+                  ))}
+                </div>
+                <h3>After the triggered script finishes</h3>
+                <label className="automation-settings-radio">
+                  <input
+                    type="radio"
+                    name={`after-trigger-${selectedTrigger.id}`}
+                    checked={selectedTrigger.afterTrigger === "resume"}
+                    onChange={() => updateSelectedTrigger((trigger) => ({ ...trigger, afterTrigger: "resume" }))}
+                  />
+                  Resume the previously running script
+                </label>
+                <label className="automation-settings-radio automation-settings-radio-script">
+                  <input
+                    type="radio"
+                    name={`after-trigger-${selectedTrigger.id}`}
+                    checked={selectedTrigger.afterTrigger === "switch"}
+                    onChange={() => updateSelectedTrigger((trigger) => ({ ...trigger, afterTrigger: "switch" }))}
+                  />
+                  <span>Switch to another script:</span>
+                  <select
+                    aria-label="Script to switch to"
+                    value={selectedTrigger.switchScriptId ?? ""}
+                    disabled={settings.scripts.length === 0}
+                    onChange={(event) => updateSelectedTrigger((trigger) => ({
+                      ...trigger,
+                      switchScriptId: event.target.value ? Number(event.target.value) : null,
+                    }))}
+                  >
+                    {settings.scripts.map((script) => <option key={script.id} value={script.id}>{script.name || "Untitled script"}</option>)}
+                    {!settings.scripts.length && <option value="">No scripts</option>}
+                  </select>
+                </label>
+                <label className="automation-settings-radio">
+                  <input
+                    type="radio"
+                    name={`after-trigger-${selectedTrigger.id}`}
+                    checked={selectedTrigger.afterTrigger === "stop"}
+                    onChange={() => updateSelectedTrigger((trigger) => ({ ...trigger, afterTrigger: "stop" }))}
+                  />
+                  Stop automation
+                </label>
+              </>
+            )}
+            {!selectedTrigger && <p className="automation-settings-help">No triggers yet. Select Add Trigger to create one.</p>}
             <p className="automation-settings-help">Triggers can be enabled by a script when it starts and automatically disabled when that script stops.</p>
           </>
         )}
-        <div className="automation-settings-footer">
-          <span>Controls are illustrative only.</span>
-          <button type="button" disabled>Save</button>
+        <div className={`automation-settings-footer${saveError ? " automation-settings-footer-error" : ""}`}>
+          <span role={saveError ? "alert" : undefined}>
+            {saveError ?? "Changes are autosaved."}
+          </span>
         </div>
       </div>
     </main>
