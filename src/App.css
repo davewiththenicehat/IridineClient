@@ -97,8 +97,11 @@ body {
 .automation-trigger-toggle { flex: 0 0 auto; border: 1px solid #52615f; border-radius: 8px; background: #252d2f; color: #a9c2bb; padding: 2px 5px; cursor: pointer; font: inherit; font-size: 8px; font-weight: 700; }
 .automation-trigger-toggle:hover { border-color: #829794; color: #fff; }
 .automation-trigger-toggle-enabled { border-color: #386479; color: #8ccce0; }
-.automation-trigger-setting-toggle { margin: 0 0 10px 140px; border: 1px solid #52615f; border-radius: 3px; background: #303a3c; color: #d9e3df; padding: 6px 12px; cursor: pointer; font: inherit; font-size: 11px; font-weight: 700; }
+.automation-trigger-setting-toggle { justify-self: start; margin: 0; border: 1px solid #52615f; border-radius: 3px; background: #303a3c; color: #d9e3df; padding: 6px 12px; cursor: pointer; font: inherit; font-size: 11px; font-weight: 700; }
 .automation-trigger-setting-toggle:hover { border-color: #829794; background: #3b4849; color: #fff; }
+.automation-trigger-priority-button { justify-self: start; min-width: 42px; border: 1px solid #405052; border-radius: 3px; background: #171d1e; color: #d9e3df; padding: 6px 10px; cursor: pointer; font: inherit; font-size: 12px; }
+.automation-trigger-priority-button:hover:not(:disabled) { border-color: #6b9991; color: #fff; }
+.automation-trigger-priority-button:disabled { cursor: default; opacity: .65; }
 .automation-add-button { width: 100%; border: 1px solid #405052; border-radius: 3px; background: #202829; color: #718583; padding: 5px; font: inherit; font-size: 9px; }
 .automation-condition { display: flex; flex-direction: column; gap: 4px; border-left: 2px solid #d8b37d; margin-top: 8px; padding: 2px 0 2px 7px; }
 .automation-condition > span,
@@ -199,6 +202,26 @@ body {
 .automation-add-condition-button { display: block; margin-top: 8px; }
 .automation-trigger-pause { border-left: 2px solid #d8b37d; margin: 4px 0 10px; padding: 8px 10px; background: #1b2224; color: #c3d6d1; font-size: 12px; }
 .automation-trigger-pause span { margin-left: 4px; }
+.automation-priority-backdrop { position: fixed; z-index: 20; inset: 0; display: grid; place-items: center; background: #000a; padding: 20px; }
+.automation-priority-dialog { width: min(100%, 520px); max-height: min(80vh, 620px); overflow: auto; border: 1px solid #52615f; border-radius: 5px; background: #171d1e; padding: 16px; box-shadow: 0 10px 40px #0009; }
+.automation-priority-dialog-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; }
+.automation-priority-dialog-header h3 { margin: 0; border: 0; padding: 0; color: #d8b37d; font-size: 15px; }
+.automation-priority-dialog-header p { margin: 6px 0 12px; color: #91a19e; font-size: 11px; line-height: 1.5; }
+.automation-priority-dialog-header > button,
+.automation-priority-item button { border: 1px solid #405052; border-radius: 3px; background: #202829; color: #a9c2bb; cursor: pointer; font: inherit; }
+.automation-priority-dialog-header > button { width: 26px; height: 26px; padding: 0; font-size: 18px; }
+.automation-priority-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.automation-priority-item { display: grid; grid-template-columns: 18px 78px minmax(0, 1fr) auto; align-items: center; gap: 9px; border: 1px solid #303b3d; border-radius: 3px; background: #1b2224; padding: 7px; color: #c3d6d1; cursor: grab; }
+.automation-priority-item-dragging { opacity: .45; }
+.automation-priority-drag-handle { color: #718583; font-size: 14px; }
+.automation-priority-number { color: #91a19e; font-size: 10px; white-space: nowrap; }
+.automation-priority-item strong { overflow-wrap: anywhere; font-size: 12px; }
+.automation-priority-item > div { display: flex; gap: 4px; }
+.automation-priority-item button { min-width: 26px; height: 26px; }
+.automation-priority-item button:hover:not(:disabled),
+.automation-priority-dialog-header > button:hover { border-color: #6b9991; color: #fff; }
+.automation-priority-item button:disabled { cursor: not-allowed; opacity: .4; }
+.automation-priority-dialog-footer { display: flex; justify-content: flex-end; margin-top: 12px; }
 .automation-settings-radio-script { display: grid; grid-template-columns: auto auto minmax(180px, 1fr); }
 .automation-settings-footer { position: sticky; bottom: -70px; display: flex; align-items: center; margin: 26px -22px -70px; border-top: 1px solid #30383b; background: #171d1e; padding: 12px 22px; color: #718583; font-size: 10px; }
 .automation-settings-footer span { overflow-wrap: anywhere; }

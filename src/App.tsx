@@ -551,7 +551,7 @@ function AutomationPreview({ onEdit }: { onEdit: (section: "scripts" | "triggers
           <h3 id="automation-triggers-heading">Triggers</h3>
           <button type="button" className="automation-edit-button" onClick={() => onEdit("triggers")}>Edit</button>
         </div>
-        {settings.triggers.map((trigger) => (
+        {[...settings.triggers].sort((a, b) => a.priority - b.priority || a.id - b.id).map((trigger) => (
           <article className="automation-card automation-trigger" key={trigger.id}>
             <div className="automation-card-heading">
               <strong>{trigger.name || "Untitled trigger"}</strong>
@@ -562,8 +562,10 @@ function AutomationPreview({ onEdit }: { onEdit: (section: "scripts" | "triggers
                 aria-pressed={trigger.enabled}
               >{trigger.enabled ? "ENABLED" : "DISABLED"}</button>
             </div>
+            {trigger.enabled && <div className="automation-running-step">Running step: —</div>}
           </article>
         ))}
+        {settings.triggers.length === 0 && <p className="automation-settings-help">No triggers. Select Edit to add one.</p>}
         {settings.triggers.length === 0 && <p className="automation-settings-help">No triggers. Select Edit to add one.</p>}
       </section>
       {saveError && <p className="automation-settings-footer-error" role="alert">{saveError}</p>}
@@ -1627,6 +1629,7 @@ type AutomationAfterTrigger = "resume" | "switch" | "stop";
 type AutomationTriggerPreview = {
   id: number;
   name: string;
+  priority: number;
   enabled: boolean;
   runWaitKind: AutomationTriggerRunWaitKind;
   runWaitValue: string;
@@ -1635,8 +1638,9 @@ type AutomationTriggerPreview = {
   afterTrigger: AutomationAfterTrigger;
   switchScriptId: number | null;
 };
-type AutomationTriggerInput = Omit<AutomationTriggerPreview, "enabled" | "runWaitKind" | "runWaitValue"> & {
+type AutomationTriggerInput = Omit<AutomationTriggerPreview, "enabled" | "priority" | "runWaitKind" | "runWaitValue"> & {
   enabled?: boolean;
+  priority?: number;
   runWaitKind?: AutomationTriggerRunWaitKind;
   runWaitValue?: string;
 };
@@ -1724,6 +1728,7 @@ function isAutomationTrigger(value: unknown): value is AutomationTriggerInput {
   const trigger = value as Record<string, unknown>;
   return typeof trigger.id === "number"
     && typeof trigger.name === "string"
+    && (trigger.priority === undefined || (typeof trigger.priority === "number" && Number.isInteger(trigger.priority) && trigger.priority > 0))
     && (trigger.enabled === undefined || typeof trigger.enabled === "boolean")
     && (trigger.runWaitKind === undefined
       || ["immediate", "busy", "seconds", "screen-text", "raw-text"].includes(String(trigger.runWaitKind)))
@@ -1799,6 +1804,7 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
       {
         id: 1,
         name: "Recover when fatigued",
+        priority: 1,
         enabled: false,
         runWaitKind: "immediate",
         runWaitValue: "",
@@ -1810,6 +1816,7 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
       {
         id: 2,
         name: "Stop on health threshold",
+        priority: 2,
         enabled: false,
         runWaitKind: "immediate",
         runWaitValue: "",
@@ -1830,6 +1837,8 @@ function isAutomationSettingsData(value: unknown): value is AutomationSettingsIn
     if (typeof trigger !== "object" || trigger === null) return false;
     const candidate = trigger as Record<string, unknown>;
     if (typeof candidate.id !== "number" || typeof candidate.name !== "string") return false;
+    if (candidate.priority !== undefined
+      && (typeof candidate.priority !== "number" || !Number.isInteger(candidate.priority) || candidate.priority < 1)) return false;
     if (candidate.enabled !== undefined && typeof candidate.enabled !== "boolean") return false;
     if (candidate.runWaitKind !== undefined
       && !["immediate", "busy", "seconds", "screen-text", "raw-text"].includes(String(candidate.runWaitKind))) return false;
@@ -1866,9 +1875,10 @@ function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationS
       disableTriggerOnStopIds: script.disableTriggerOnStopIds
         ?? [...script.enabledTriggerIds],
     })),
-    triggers: data.triggers.map((trigger) => {
+    triggers: data.triggers.map((trigger, index) => {
       return {
         ...trigger,
+        priority: trigger.priority ?? index + 1,
         enabled: trigger.enabled ?? false,
         runWaitKind: trigger.runWaitKind ?? "immediate",
         runWaitValue: trigger.runWaitValue ?? "",
@@ -2069,8 +2079,11 @@ function AutomationSettingsWindow() {
   const [selectedScriptId, setSelectedScriptId] = useState(settings.scripts[0]?.id ?? 0);
   const [selectedTriggerId, setSelectedTriggerId] = useState(1);
   const [triggerToAddId, setTriggerToAddId] = useState("");
+  const [showTriggerPriority, setShowTriggerPriority] = useState(false);
+  const [draggedTriggerId, setDraggedTriggerId] = useState<number | null>(null);
   const selectedScript = settings.scripts.find((script) => script.id === selectedScriptId) ?? settings.scripts[0];
   const selectedTrigger = settings.triggers.find((trigger) => trigger.id === selectedTriggerId) ?? settings.triggers[0];
+  const priorityOrderedTriggers = [...settings.triggers].sort((a, b) => a.priority - b.priority || a.id - b.id);
 
   useEffect(() => {
     try {
@@ -2133,6 +2146,7 @@ function AutomationSettingsWindow() {
     const trigger: AutomationTriggerPreview = {
       id,
       name: `New trigger ${id}`,
+      priority: Math.max(0, ...settings.triggers.map((trigger) => trigger.priority)) + 1,
       enabled: false,
       runWaitKind: "immediate",
       runWaitValue: "",
@@ -2150,12 +2164,12 @@ function AutomationSettingsWindow() {
     if (!selectedTrigger) return;
     const confirmed = window.confirm(`Remove the trigger "${selectedTrigger.name || "Untitled trigger"}"? It will also be removed from scripts that enable it.`);
     if (!confirmed) return;
-    const remainingTriggers = settings.triggers.filter((trigger) => trigger.id !== selectedTrigger.id);
-    const selectedIndex = settings.triggers.findIndex((trigger) => trigger.id === selectedTrigger.id);
+    const remainingTriggers = priorityOrderedTriggers.filter((trigger) => trigger.id !== selectedTrigger.id);
+    const selectedIndex = priorityOrderedTriggers.findIndex((trigger) => trigger.id === selectedTrigger.id);
     const nextTrigger = remainingTriggers[Math.min(selectedIndex, remainingTriggers.length - 1)];
     setSettings((current) => ({
       ...current,
-      triggers: current.triggers.filter((trigger) => trigger.id !== selectedTrigger.id),
+      triggers: remainingTriggers.map((trigger, index) => ({ ...trigger, priority: index + 1 })),
       scripts: current.scripts.map((script) => ({
         ...script,
         enabledTriggerIds: script.enabledTriggerIds.filter((id) => id !== selectedTrigger.id),
@@ -2171,6 +2185,22 @@ function AutomationSettingsWindow() {
       ...current,
       triggers: current.triggers.map((trigger) => trigger.id === selectedTrigger.id ? update(trigger) : trigger),
     }));
+  }
+
+  function reorderTriggers(draggedId: number, targetId: number) {
+    if (draggedId === targetId) return;
+    setSettings((current) => {
+      const ordered = [...current.triggers].sort((a, b) => a.priority - b.priority || a.id - b.id);
+      const fromIndex = ordered.findIndex((trigger) => trigger.id === draggedId);
+      const toIndex = ordered.findIndex((trigger) => trigger.id === targetId);
+      if (fromIndex === -1 || toIndex === -1) return current;
+      const [moved] = ordered.splice(fromIndex, 1);
+      ordered.splice(toIndex, 0, moved);
+      return {
+        ...current,
+        triggers: ordered.map((trigger, index) => ({ ...trigger, priority: index + 1 })),
+      };
+    });
   }
 
   async function exportAutomationItem(kind: "scripts" | "triggers") {
@@ -2237,6 +2267,7 @@ function AutomationSettingsWindow() {
         const trigger: AutomationTriggerPreview = {
           ...imported,
           id,
+          priority: Math.max(0, ...settings.triggers.map((trigger) => trigger.priority)) + 1,
           enabled: imported.enabled ?? false,
           runWaitKind: imported.runWaitKind ?? "immediate",
           runWaitValue: imported.runWaitValue ?? "",
@@ -2259,7 +2290,7 @@ function AutomationSettingsWindow() {
       ...trigger,
       conditions: [...trigger.conditions, {
         id: Math.max(0, ...trigger.conditions.map((condition) => condition.id)) + 1,
-        kind: trigger.conditions.some((condition) => condition.kind === "busy") ? "character-state" : "busy",
+        kind: "character-state",
         stateName: "Fatigue",
         stateOperator: "at-or-below",
         stateValue: "15",
@@ -2521,7 +2552,9 @@ function AutomationSettingsWindow() {
                 disabled={!selectedTrigger}
                 onChange={(event) => setSelectedTriggerId(Number(event.target.value))}
               >
-                {settings.triggers.map((trigger) => <option key={trigger.id} value={trigger.id}>{trigger.name}</option>)}
+                {priorityOrderedTriggers.map((trigger) => (
+                  <option key={trigger.id} value={trigger.id}>Priority {trigger.priority}: Then {trigger.name || "Untitled trigger"}</option>
+                ))}
                 {!selectedTrigger && <option value="">No triggers</option>}
               </select>
             </label>
@@ -2534,12 +2567,25 @@ function AutomationSettingsWindow() {
                     onChange={(event) => updateSelectedTrigger((trigger) => ({ ...trigger, name: event.target.value }))}
                   />
                 </label>
-                <button
-                  type="button"
-                  className="automation-trigger-setting-toggle"
-                  onClick={() => updateSelectedTrigger((trigger) => ({ ...trigger, enabled: !trigger.enabled }))}
-                  aria-pressed={selectedTrigger.enabled}
-                >{selectedTrigger.enabled ? "Enabled" : "Disabled"}</button>
+                <div className="automation-settings-field automation-trigger-status-field">
+                  <span>Status</span>
+                  <button
+                    type="button"
+                    className="automation-trigger-setting-toggle"
+                    onClick={() => updateSelectedTrigger((trigger) => ({ ...trigger, enabled: !trigger.enabled }))}
+                    aria-pressed={selectedTrigger.enabled}
+                  >{selectedTrigger.enabled ? "Enabled" : "Disabled"}</button>
+                </div>
+                <div className="automation-settings-field automation-trigger-priority-field">
+                  <span>Priority</span>
+                  <button
+                    type="button"
+                    className="automation-trigger-priority-button"
+                    onClick={() => setShowTriggerPriority(true)}
+                    aria-haspopup="dialog"
+                    aria-label={`Priority ${selectedTrigger.priority}; click to reorder triggers`}
+                  >{selectedTrigger.priority}</button>
+                </div>
                 <h3>Trigger is called when</h3>
                 <div className="automation-trigger-conditions">
                   {selectedTrigger.conditions.map((condition, conditionIndex) => (
@@ -2642,7 +2688,7 @@ function AutomationSettingsWindow() {
                 <p className="automation-settings-help">The trigger occurs when any listed scenario matches.</p>
                 <h3>When the condition is met</h3>
                 <div className="automation-trigger-pause">
-                  <strong>Pause the currently running script then:</strong>
+                  <strong>Pause running script or trigger then:</strong>
                 </div>
                 <div className="automation-trigger-start-wait">
                   <select
@@ -2767,9 +2813,62 @@ function AutomationSettingsWindow() {
                     checked={selectedTrigger.afterTrigger === "stop"}
                     onChange={() => updateSelectedTrigger((trigger) => ({ ...trigger, afterTrigger: "stop" }))}
                   />
-                  Stop automation
+                  Stop running script
                 </label>
               </>
+            )}
+            {showTriggerPriority && selectedTrigger && (
+              <div className="automation-priority-backdrop" onMouseDown={(event) => {
+                if (event.target === event.currentTarget) setShowTriggerPriority(false);
+              }}>
+                <section className="automation-priority-dialog" role="dialog" aria-modal="true" aria-labelledby="automation-priority-title">
+                  <div className="automation-priority-dialog-header">
+                    <div>
+                      <h3 id="automation-priority-title">Set trigger priority</h3>
+                      <p>Priority 1 runs first. Drag to reorder, or use the arrow buttons.</p>
+                    </div>
+                    <button type="button" aria-label="Close priority settings" onClick={() => setShowTriggerPriority(false)}>×</button>
+                  </div>
+                  <ol className="automation-priority-list">
+                    {priorityOrderedTriggers.map((trigger, index) => (
+                      <li
+                        key={trigger.id}
+                        draggable
+                        onDragStart={() => setDraggedTriggerId(trigger.id)}
+                        onDragOver={(event) => event.preventDefault()}
+                        onDrop={(event) => {
+                          event.preventDefault();
+                          if (draggedTriggerId !== null) reorderTriggers(draggedTriggerId, trigger.id);
+                          setDraggedTriggerId(null);
+                        }}
+                        onDragEnd={() => setDraggedTriggerId(null)}
+                        className={draggedTriggerId === trigger.id ? "automation-priority-item automation-priority-item-dragging" : "automation-priority-item"}
+                      >
+                        <span className="automation-priority-drag-handle" aria-hidden="true">⋮⋮</span>
+                        <span className="automation-priority-number">Priority {index + 1}</span>
+                        <strong>{trigger.name || "Untitled trigger"}</strong>
+                        <div>
+                          <button
+                            type="button"
+                            aria-label={`Move ${trigger.name || "trigger"} higher`}
+                            disabled={index === 0}
+                            onClick={() => reorderTriggers(trigger.id, priorityOrderedTriggers[index - 1].id)}
+                          >↑</button>
+                          <button
+                            type="button"
+                            aria-label={`Move ${trigger.name || "trigger"} lower`}
+                            disabled={index === priorityOrderedTriggers.length - 1}
+                            onClick={() => reorderTriggers(trigger.id, priorityOrderedTriggers[index + 1].id)}
+                          >↓</button>
+                        </div>
+                      </li>
+                    ))}
+                  </ol>
+                  <div className="automation-priority-dialog-footer">
+                    <button type="button" className="automation-add-script-button" onClick={() => setShowTriggerPriority(false)}>Done</button>
+                  </div>
+                </section>
+              </div>
             )}
             {!selectedTrigger && <p className="automation-settings-help">No triggers yet. Select Add Trigger to create one.</p>}
             <p className="automation-settings-help">Triggers can be enabled by a script when it starts and automatically disabled when that script stops.</p>
