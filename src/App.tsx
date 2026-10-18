@@ -1604,6 +1604,7 @@ function openAutomationSettingsWindow(section: "scripts" | "triggers") {
 }
 
 type AutomationWaitKind = "busy" | "seconds" | "screen-text" | "raw-text" | "loop";
+type AutomationTriggerRunWaitKind = "immediate" | Exclude<AutomationWaitKind, "loop">;
 type AutomationStepPreview = {
   id: number;
   action: string;
@@ -1627,13 +1628,17 @@ type AutomationTriggerPreview = {
   id: number;
   name: string;
   enabled: boolean;
+  runWaitKind: AutomationTriggerRunWaitKind;
+  runWaitValue: string;
   conditions: AutomationTriggerCondition[];
   steps: AutomationStepPreview[];
   afterTrigger: AutomationAfterTrigger;
   switchScriptId: number | null;
 };
-type AutomationTriggerInput = Omit<AutomationTriggerPreview, "enabled"> & {
+type AutomationTriggerInput = Omit<AutomationTriggerPreview, "enabled" | "runWaitKind" | "runWaitValue"> & {
   enabled?: boolean;
+  runWaitKind?: AutomationTriggerRunWaitKind;
+  runWaitValue?: string;
 };
 type AutomationScriptPreview = {
   id: number;
@@ -1720,6 +1725,9 @@ function isAutomationTrigger(value: unknown): value is AutomationTriggerInput {
   return typeof trigger.id === "number"
     && typeof trigger.name === "string"
     && (trigger.enabled === undefined || typeof trigger.enabled === "boolean")
+    && (trigger.runWaitKind === undefined
+      || ["immediate", "busy", "seconds", "screen-text", "raw-text"].includes(String(trigger.runWaitKind)))
+    && (trigger.runWaitValue === undefined || typeof trigger.runWaitValue === "string")
     && Array.isArray(trigger.conditions)
     && trigger.conditions.every(isAutomationTriggerCondition)
     && Array.isArray(trigger.steps)
@@ -1792,6 +1800,8 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
         id: 1,
         name: "Recover when fatigued",
         enabled: false,
+        runWaitKind: "immediate",
+        runWaitValue: "",
         conditions: defaultConditions,
         steps: defaultTriggerSteps,
         afterTrigger: "resume",
@@ -1801,6 +1811,8 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
         id: 2,
         name: "Stop on health threshold",
         enabled: false,
+        runWaitKind: "immediate",
+        runWaitValue: "",
         conditions: [{ ...defaultConditions[0], id: 1, stateName: "Health" }],
         steps: [{ id: 1, action: "", waitKind: "busy", waitValue: "" }],
         afterTrigger: "resume",
@@ -1819,6 +1831,9 @@ function isAutomationSettingsData(value: unknown): value is AutomationSettingsIn
     const candidate = trigger as Record<string, unknown>;
     if (typeof candidate.id !== "number" || typeof candidate.name !== "string") return false;
     if (candidate.enabled !== undefined && typeof candidate.enabled !== "boolean") return false;
+    if (candidate.runWaitKind !== undefined
+      && !["immediate", "busy", "seconds", "screen-text", "raw-text"].includes(String(candidate.runWaitKind))) return false;
+    if (candidate.runWaitValue !== undefined && typeof candidate.runWaitValue !== "string") return false;
     if (candidate.conditions !== undefined
       && (!Array.isArray(candidate.conditions) || !candidate.conditions.every(isAutomationTriggerCondition))) return false;
     if (candidate.steps !== undefined
@@ -1855,6 +1870,8 @@ function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationS
       return {
         ...trigger,
         enabled: trigger.enabled ?? false,
+        runWaitKind: trigger.runWaitKind ?? "immediate",
+        runWaitValue: trigger.runWaitValue ?? "",
         conditions: trigger.conditions ?? [{
           id: 1,
           kind: "character-state",
@@ -2054,7 +2071,6 @@ function AutomationSettingsWindow() {
   const [triggerToAddId, setTriggerToAddId] = useState("");
   const selectedScript = settings.scripts.find((script) => script.id === selectedScriptId) ?? settings.scripts[0];
   const selectedTrigger = settings.triggers.find((trigger) => trigger.id === selectedTriggerId) ?? settings.triggers[0];
-  const triggerHasBusyCondition = selectedTrigger?.conditions.some((condition) => condition.kind === "busy") ?? false;
 
   useEffect(() => {
     try {
@@ -2118,7 +2134,9 @@ function AutomationSettingsWindow() {
       id,
       name: `New trigger ${id}`,
       enabled: false,
-      conditions: [{ id: 1, kind: "busy", stateName: "Fatigue", stateOperator: "at-or-below", stateValue: "15", value: "" }],
+      runWaitKind: "immediate",
+      runWaitValue: "",
+      conditions: [{ id: 1, kind: "character-state", stateName: "Fatigue", stateOperator: "at-or-below", stateValue: "15", value: "" }],
       steps: [{ id: 1, action: "", waitKind: "busy", waitValue: "" }],
       afterTrigger: "resume",
       switchScriptId: settings.scripts[0]?.id ?? null,
@@ -2220,6 +2238,8 @@ function AutomationSettingsWindow() {
           ...imported,
           id,
           enabled: imported.enabled ?? false,
+          runWaitKind: imported.runWaitKind ?? "immediate",
+          runWaitValue: imported.runWaitValue ?? "",
           switchScriptId: imported.switchScriptId !== null && validScriptIds.has(imported.switchScriptId)
             ? imported.switchScriptId
             : settings.scripts[1]?.id ?? settings.scripts[0]?.id ?? null,
@@ -2520,7 +2540,7 @@ function AutomationSettingsWindow() {
                   onClick={() => updateSelectedTrigger((trigger) => ({ ...trigger, enabled: !trigger.enabled }))}
                   aria-pressed={selectedTrigger.enabled}
                 >{selectedTrigger.enabled ? "Enabled" : "Disabled"}</button>
-                <h3>Runs when</h3>
+                <h3>Trigger is called when</h3>
                 <div className="automation-trigger-conditions">
                   {selectedTrigger.conditions.map((condition, conditionIndex) => (
                     <div className="automation-trigger-condition" key={condition.id}>
@@ -2534,9 +2554,6 @@ function AutomationSettingsWindow() {
                             : item),
                         }))}
                       >
-                        <option value="busy" disabled={triggerHasBusyCondition && condition.kind !== "busy"}>
-                          You are no longer busy. Appears on screen.
-                        </option>
                         <option value="character-state">Character state</option>
                         <option value="screen-text">Custom text appears on player screen</option>
                         <option value="raw-text">Custom text appears in raw stream.</option>
@@ -2625,8 +2642,51 @@ function AutomationSettingsWindow() {
                 <p className="automation-settings-help">The trigger occurs when any listed scenario matches.</p>
                 <h3>When the condition is met</h3>
                 <div className="automation-trigger-pause">
-                  <strong>Pause the currently running script</strong>
-                  <span>and run these actions:</span>
+                  <strong>Pause the currently running script then:</strong>
+                </div>
+                <div className="automation-trigger-start-wait">
+                  <select
+                    aria-label="When to run trigger actions"
+                    value={selectedTrigger.runWaitKind}
+                    onChange={(event) => updateSelectedTrigger((trigger) => ({
+                      ...trigger,
+                      runWaitKind: event.target.value as AutomationTriggerRunWaitKind,
+                    }))}
+                  >
+                    <option value="immediate">Immediately run:</option>
+                    <option value="busy">After "You are no longer busy." appears on screen run:</option>
+                    <option value="seconds">After seconds run:</option>
+                    <option value="screen-text">After this text appears on the player screen run:</option>
+                    <option value="raw-text">After this text appears in the raw stream run:</option>
+                  </select>
+                  {selectedTrigger.runWaitKind === "seconds" && (
+                    <div className="automation-seconds-control">
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        value={selectedTrigger.runWaitValue}
+                        onChange={(event) => updateSelectedTrigger((trigger) => ({ ...trigger, runWaitValue: event.target.value }))}
+                        aria-label="Seconds to wait before running trigger actions"
+                      />
+                      <span>seconds</span>
+                    </div>
+                  )}
+                  {(selectedTrigger.runWaitKind === "screen-text" || selectedTrigger.runWaitKind === "raw-text") && (
+                    <div className="automation-trigger-pattern">
+                      <input
+                        value={selectedTrigger.runWaitValue}
+                        onChange={(event) => updateSelectedTrigger((trigger) => ({ ...trigger, runWaitValue: event.target.value }))}
+                        placeholder="Enter text or regex pattern"
+                        aria-label={selectedTrigger.runWaitKind === "screen-text"
+                          ? "Screen text or regex pattern before trigger actions"
+                          : "Raw stream text or regex pattern before trigger actions"}
+                      />
+                      <small>{selectedTrigger.runWaitKind === "screen-text"
+                        ? "appears on player screen."
+                        : "appears in raw stream."}</small>
+                    </div>
+                  )}
                 </div>
                 <div className="automation-settings-step-header">
                   <span>Step</span>

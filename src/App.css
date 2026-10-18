@@ -172,6 +172,12 @@ body {
 .automation-settings-radio { display: flex; align-items: center; gap: 8px; margin: 9px 0; color: #c3d6d1; font-size: 12px; }
 .automation-settings-check input,
 .automation-settings-radio input { accent-color: #6b9991; }
+.automation-trigger-start-wait { display: flex; max-width: 100%; flex-direction: column; align-items: flex-start; gap: 7px; margin: 0 0 10px; }
+.automation-trigger-start-wait > select { width: min(100%, 420px); box-sizing: border-box; border: 1px solid #405052; background: #171d1e; color: #d9e3df; padding: 7px; font: inherit; font-size: 11px; }
+.automation-trigger-start-wait .automation-seconds-control input,
+.automation-trigger-start-wait .automation-trigger-pattern input { min-width: 0; border: 1px solid #405052; background: #171d1e; color: #d9e3df; padding: 7px; font: inherit; }
+.automation-trigger-start-wait .automation-seconds-control input { width: 86px; box-sizing: border-box; }
+.automation-trigger-start-wait .automation-trigger-pattern { width: min(100%, 420px); }
 .automation-trigger-conditions { display: flex; flex-direction: column; gap: 7px; }
 .automation-trigger-condition { display: flex; flex-direction: column; gap: 6px; border: 1px solid #303b3d; border-radius: 3px; background: #1b2224; padding: 7px; }
 .automation-trigger-condition > select,
