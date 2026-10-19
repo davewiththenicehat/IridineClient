@@ -165,6 +165,9 @@ type CompassExits = Record<CompassDirection, boolean>;
 type MapRoom = { x: number; y: number; size: number; color: string };
 type MapExit = { x: number; y: number; direction: string; open: boolean };
 
+const roomRecordPattern = /(-?\d+),(-?\d+),(\d+),(#[\da-f]+),(\d+(?:\.\d+)?)/gi;
+const exitRecordPattern = /(-?\d+),(-?\d+),(\w+),(\d+),?/gi;
+
 const emptyCompassExits = (): CompassExits => ({
   north: false, northeast: false, east: false, southeast: false,
   south: false, southwest: false, west: false, northwest: false,
@@ -195,18 +198,48 @@ function parseSkoot7(text: string): CompassExits | null {
 function filterServerText(text: string) {
   const visibleLines: string[] = [];
   let compassExits: CompassExits | null = null;
-  const rooms: MapRoom[] = [];
-  const exits: MapExit[] = [];
-  for (const line of text.split(/\r?\n/)) {
+  let roomPayload: string | null = null;
+  let exitPayload: string | null = null;
+  const malformedRoomPayload: string[] = [];
+  const malformedExitPayload: string[] = [];
+  for (const line of text.split(/\r\n|\r|\n/)) {
+    if (/^\s*SKOOT\s+[89]\b/i.test(line)) continue;
+
     const skoot7 = parseSkoot7(line);
     if (skoot7) compassExits = skoot7;
     else if (/^\s*SKOOT\s+6\b/i.test(line)) {
-      for (const match of line.matchAll(/(-?\d+),(-?\d+),(\d+),(#[\da-f]+),[\d.]+/gi)) rooms.push({ x: Number(match[1]), y: Number(match[2]), size: Number(match[3]), color: match[4] });
+      roomPayload = line;
     } else if (/^\s*SKOOT\s+10\b/i.test(line)) {
-      for (const match of line.matchAll(/(-?\d+),(-?\d+),([a-z]+),(\d+)/gi)) exits.push({ x: Number(match[1]), y: Number(match[2]), direction: match[3].toLowerCase(), open: match[4] === "1" });
-    } else if (!/^\s*SKOOT\s+[89]\b/i.test(line)) visibleLines.push(line);
+      exitPayload = line;
+    } else {
+      roomRecordPattern.lastIndex = 0;
+      const hasRoomRecord = roomRecordPattern.test(line);
+      roomRecordPattern.lastIndex = 0;
+      exitRecordPattern.lastIndex = 0;
+      const hasExitRecord = exitRecordPattern.test(line);
+      exitRecordPattern.lastIndex = 0;
+      if (hasRoomRecord) malformedRoomPayload.push(line);
+      if (hasExitRecord) malformedExitPayload.push(line);
+      if (!hasRoomRecord && !hasExitRecord) visibleLines.push(line);
+    }
   }
-  return { visibleText: visibleLines.join("\n"), compassExits, rooms, exits };
+  return { visibleText: visibleLines.join("\n"), compassExits, roomPayload, exitPayload, malformedRoomPayload, malformedExitPayload };
+}
+
+function parseMapRooms(payload: string): MapRoom[] {
+  const rooms: MapRoom[] = [];
+  for (const match of payload.matchAll(roomRecordPattern)) {
+    rooms.push({ x: Number(match[1]), y: Number(match[2]), size: Number(match[3]), color: match[4] });
+  }
+  return rooms;
+}
+
+function parseMapExits(payload: string): MapExit[] {
+  const exits: MapExit[] = [];
+  for (const match of payload.matchAll(exitRecordPattern)) {
+    exits.push({ x: Number(match[1]), y: Number(match[2]), direction: match[3].toLowerCase(), open: match[4] === "1" });
+  }
+  return exits;
 }
 
 function findCommunicationLines(text: string) {
@@ -770,6 +803,8 @@ function ClientApp() {
   const [compassExits, setCompassExits] = useState<CompassExits>(() => emptyCompassExits());
   const [mapRooms, setMapRooms] = useState<MapRoom[]>([]);
   const [mapExits, setMapExits] = useState<MapExit[]>([]);
+  const latestRoomSkootRef = useRef("");
+  const latestExitSkootRef = useRef("");
   const [rightSidebarWidth, setRightSidebarWidth] = useState(260);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(260);
   const [rightSidebarCollapsed, setRightSidebarCollapsed] = useState(false);
@@ -788,6 +823,25 @@ function ClientApp() {
   const automationRuntimeRef = useRef<AutomationRuntime | null>(null);
   inputModeRef.current = inputMode;
   connectionStatusRef.current = connectionStatus;
+
+  function updateMapData(filtered: ReturnType<typeof filterServerText>) {
+    if (filtered.roomPayload !== null) {
+      latestRoomSkootRef.current = filtered.roomPayload;
+      setMapRooms(parseMapRooms(latestRoomSkootRef.current));
+    }
+    if (filtered.malformedRoomPayload.length) {
+      latestRoomSkootRef.current += `,${filtered.malformedRoomPayload.join(",")}`;
+      setMapRooms(parseMapRooms(latestRoomSkootRef.current));
+    }
+    if (filtered.exitPayload !== null) {
+      latestExitSkootRef.current = filtered.exitPayload;
+      setMapExits(parseMapExits(latestExitSkootRef.current));
+    }
+    if (filtered.malformedExitPayload.length) {
+      latestExitSkootRef.current += `,${filtered.malformedExitPayload.join(",")}`;
+      setMapExits(parseMapExits(latestExitSkootRef.current));
+    }
+  }
 
   const activeCharacter = parserSnapshot?.characters.find(
     (character) => character.name === parserSnapshot.active_character,
@@ -815,8 +869,7 @@ function ClientApp() {
       if (result.text) {
         const filtered = filterServerText(result.text);
         if (filtered.compassExits) setCompassExits(filtered.compassExits);
-        if (filtered.rooms.length) { setMapRooms(filtered.rooms); setMapExits([]); }
-        if (filtered.exits.length) setMapExits(filtered.exits);
+        updateMapData(filtered);
         if (filtered.visibleText) {
           automationRuntimeRef.current?.observeScreenText(filtered.visibleText);
           appendGameOutput(filtered.visibleText);
@@ -974,8 +1027,7 @@ function ClientApp() {
       if (filtered.compassExits) {
         setCompassExits(filtered.compassExits);
       }
-      if (filtered.rooms.length) { setMapRooms(filtered.rooms); setMapExits([]); }
-      if (filtered.exits.length) setMapExits(filtered.exits);
+      updateMapData(filtered);
 
       if (filtered.visibleText) {
         automationRuntimeRef.current?.observeScreenText(filtered.visibleText);

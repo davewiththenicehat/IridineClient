@@ -138,3 +138,9 @@ records arrive. Errors remain in a separate in-client display; refreshing it
 loads only error entries.
 Internal `SKOOT 8` and `SKOOT 9` status lines are hidden from the main output
 while their values remain available to the status strip and parser.
+Minimap room and exit data from `SKOOT 6` and `SKOOT 10` replaces the previous
+raw payload of its type. The client retains only the latest room and exit
+payloads. When an unprefixed line matches the room or exit record pattern, it
+is appended to the corresponding latest payload and reparsed for the minimap;
+invalid records are skipped, and the malformed line is hidden from the main
+output.
