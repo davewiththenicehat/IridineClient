@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -779,7 +779,7 @@ function ClientApp() {
   const resizingCommunications = useRef<{ startY: number; startHeight: number } | null>(null);
   const communicationLineBufferRef = useRef("");
 
-  const bottomRef = useRef<HTMLDivElement | null>(null);
+  const textWindowRef = useRef<HTMLElement | null>(null);
   const communicationBottomRef = useRef<HTMLDivElement | null>(null);
   const autoConnectStartedRef = useRef(false);
   const loggedLineCountRef = useRef(0);
@@ -943,8 +943,9 @@ function ClientApp() {
     });
   }
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  useLayoutEffect(() => {
+    const container = textWindowRef.current;
+    if (container) container.scrollTop = container.scrollHeight;
   }, [lines]);
 
   useEffect(() => {
@@ -1447,14 +1448,16 @@ function ClientApp() {
               </>
             )}
           </section>
-          <section className="text-window">
+          <section
+            className="text-window"
+            ref={textWindowRef}
+          >
             {lines.map((line, index) => (
               <div key={index} className={`line line-${line.kind}`}>
                 {displayTimestamps && <span className="line-timestamp">[{formatTimestamp(lineTimestampsRef.current[index] ?? (lineTimestampsRef.current[index] = Date.now()))}] </span>}
                 {line.kind === "game" ? renderGameText(line.text) : line.text}
               </div>
             ))}
-            <div ref={bottomRef} />
           </section>
         </section>
         <div className={`right-sidebar-shell ${rightSidebarCollapsed ? "right-sidebar-shell-collapsed" : ""}`}>
