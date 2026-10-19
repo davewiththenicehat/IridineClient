@@ -737,6 +737,7 @@ function ClientApp() {
   );
 
   const [command, setCommand] = useState("");
+  const commandInputRef = useRef<HTMLInputElement | null>(null);
   const [history, setHistory] = useState<string[]>([]);
   const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [connectionStatus, setConnectionStatus] =
@@ -949,6 +950,17 @@ function ClientApp() {
   useEffect(() => {
     communicationBottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [communicationLines]);
+
+  useEffect(() => {
+    function focusCommandInput() {
+      if (document.activeElement !== commandInputRef.current) {
+        commandInputRef.current?.focus({ preventScroll: true });
+      }
+    }
+
+    window.addEventListener("focus", focusCommandInput);
+    return () => window.removeEventListener("focus", focusCommandInput);
+  }, []);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -1278,7 +1290,14 @@ function ClientApp() {
   }
 
   return (
-    <main className="client">
+    <main
+      className="client"
+      onPointerDownCapture={(event) => {
+        if ((event.target as HTMLElement).closest("button, [role='button']")) {
+          event.preventDefault();
+        }
+      }}
+    >
       <header className="top-bar">
         <div className="menu-bar">
           {[
@@ -1488,6 +1507,7 @@ function ClientApp() {
       >
         <span className="prompt">&gt;</span>
         <input
+          ref={commandInputRef}
           value={command}
           type={inputMode === "password" ? "password" : "text"}
           onChange={(event) => {
