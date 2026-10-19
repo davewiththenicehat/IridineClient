@@ -1183,7 +1183,13 @@ function ClientApp() {
     }
 
     setHistoryIndex(null);
-    setCommand("");
+    const retainCommand = inputMode !== "password";
+    setCommand(retainCommand ? trimmed : "");
+    window.requestAnimationFrame(() => {
+      const input = commandInputRef.current;
+      input?.focus({ preventScroll: true });
+      if (retainCommand) input?.select();
+    });
 
     const runtime = automationRuntimeRef.current;
     const insertion = inputMode === "command" ? parseInsertedCommand(trimmed) : null;
