@@ -37,6 +37,81 @@ body {
   grid-template-columns: minmax(180px, 22vw) minmax(0, 1fr) minmax(180px, 22vw);
 }
 
+.main-text-column {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.communication-panel {
+  display: flex;
+  flex: 0 0 auto;
+  min-height: 64px;
+  flex-direction: column;
+  border-bottom: 1px solid #30383b;
+  background: #141718;
+}
+
+.communication-panel-collapsed {
+  min-height: 0;
+}
+
+.communication-panel-header {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 25px;
+  box-sizing: border-box;
+  border-bottom: 1px solid #30383b;
+  padding: 2px 8px 2px 12px;
+  color: #a9c2bb;
+  font-size: 10px;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.communication-collapse-button {
+  display: grid;
+  width: 24px;
+  height: 20px;
+  place-items: center;
+  border: 0;
+  background: transparent;
+  color: #a9c2bb;
+  cursor: pointer;
+  font: inherit;
+  font-size: 16px;
+}
+
+.communication-collapse-button:hover {
+  background: #2a4443;
+  color: #fff;
+}
+
+.communication-panel-content {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+  padding: 5px 12px;
+  font-size: 13px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.communication-resize-handle {
+  flex: 0 0 5px;
+  cursor: row-resize;
+  touch-action: none;
+}
+
+.communication-resize-handle:hover {
+  background: #38534e;
+}
+
 .sidebar {
   min-width: 0;
   box-sizing: border-box;
@@ -53,7 +128,8 @@ body {
 .left-sidebar-shell .sidebar-left { height: 100%; box-sizing: border-box; }
 .left-sidebar-shell-collapsed { overflow: hidden; border-right: 1px solid #30383b; background: #15181a; }
 .sidebar-heading { display: flex; align-items: center; }
-.sidebar-heading .sidebar-label { flex: 1; }
+.sidebar-heading .sidebar-label { flex: 1 1 0;
+min-height: 0; }
 .sidebar-right { overflow: auto; }
 .right-sidebar-shell { position: relative; min-width: 0; overflow: hidden; }
 .right-sidebar-shell .sidebar-right { height: 100%; box-sizing: border-box; }

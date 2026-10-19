@@ -209,6 +209,13 @@ function filterServerText(text: string) {
   return { visibleText: visibleLines.join("\n"), compassExits, rooms, exits };
 }
 
+function findCommunicationLines(text: string) {
+  const document = new DOMParser().parseFromString(text, "text/html");
+  const normalizedLine = (document.body.textContent ?? text)
+    .replace(/&(?:amp;)?quot;|&#0*34;|&#x0*22;/gi, "\"");
+  return /thinks aloud:|you send the thought|you feel .+ think|,\s*["“]|a rumor is circulating around:/i.test(normalizedLine);
+}
+
 const gameColors: Record<string, string> = {
   aqua: "aqua",
   averagepurple: "#9370a8",
@@ -718,6 +725,14 @@ function ClientApp() {
     { kind: "system", text: "Iridine client started." },
     { kind: "system", text: "Auto-connecting..." },
   ]);
+  const [communicationLines, setCommunicationLines] = useState<string[]>([]);
+  const [communicationHeight, setCommunicationHeight] = useState(() => {
+    const stored = Number(localStorage.getItem("iridine.communicationHeight"));
+    return Number.isFinite(stored) && stored >= 64 ? Math.min(stored, 360) : 128;
+  });
+  const [communicationsCollapsed, setCommunicationsCollapsed] = useState(
+    () => localStorage.getItem("iridine.communicationsCollapsed") === "true",
+  );
 
   const [command, setCommand] = useState("");
   const [history, setHistory] = useState<string[]>([]);
@@ -758,8 +773,11 @@ function ClientApp() {
   const [leftSidebarCollapsed, setLeftSidebarCollapsed] = useState(false);
   const resizingRightSidebar = useRef(false);
   const resizingLeftSidebar = useRef(false);
+  const resizingCommunications = useRef<{ startY: number; startHeight: number } | null>(null);
+  const communicationLineBufferRef = useRef("");
 
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const communicationBottomRef = useRef<HTMLDivElement | null>(null);
   const autoConnectStartedRef = useRef(false);
   const loggedLineCountRef = useRef(0);
   const lineTimestampsRef = useRef<Record<number, number>>({});
@@ -798,7 +816,7 @@ function ClientApp() {
         if (filtered.exits.length) setMapExits(filtered.exits);
         if (filtered.visibleText) {
           automationRuntimeRef.current?.observeScreenText(filtered.visibleText);
-          setLines((currentLines) => [...currentLines, { kind: "game", text: filtered.visibleText }]);
+          appendGameOutput(filtered.visibleText);
         }
       }
       void refreshConnectionStatus();
@@ -811,6 +829,17 @@ function ClientApp() {
       ]);
       void refreshConnectionStatus();
       return false;
+    }
+  }
+
+  function appendGameOutput(text: string) {
+    setLines((currentLines) => [...currentLines, { kind: "game", text }]);
+    const pendingText = communicationLineBufferRef.current + text;
+    const completeLines = pendingText.split(/\r\n|\n|\r/);
+    communicationLineBufferRef.current = completeLines.pop() ?? "";
+    const matchedLines = completeLines.filter(findCommunicationLines);
+    if (matchedLines.length) {
+      setCommunicationLines((currentLines) => [...currentLines, ...matchedLines].slice(-500));
     }
   }
 
@@ -884,9 +913,40 @@ function ClientApp() {
     event.currentTarget.releasePointerCapture(event.pointerId);
   }
 
+  function startResizingCommunications(event: PointerEvent<HTMLDivElement>) {
+    event.currentTarget.setPointerCapture(event.pointerId);
+    resizingCommunications.current = { startY: event.clientY, startHeight: communicationHeight };
+  }
+
+  function moveResizingCommunications(event: PointerEvent<HTMLDivElement>) {
+    const start = resizingCommunications.current;
+    if (!start) return;
+    const height = Math.max(64, Math.min(360, start.startHeight + event.clientY - start.startY));
+    setCommunicationHeight(height);
+    localStorage.setItem("iridine.communicationHeight", String(height));
+  }
+
+  function stopResizingCommunications(event: PointerEvent<HTMLDivElement>) {
+    resizingCommunications.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  }
+
+  function toggleCommunicationsCollapsed() {
+    setCommunicationsCollapsed((collapsed) => {
+      localStorage.setItem("iridine.communicationsCollapsed", String(!collapsed));
+      return !collapsed;
+    });
+  }
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [lines]);
+
+  useEffect(() => {
+    communicationBottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [communicationLines]);
 
   useEffect(() => {
     let unlisten: (() => void) | null = null;
@@ -904,10 +964,7 @@ function ClientApp() {
 
       if (filtered.visibleText) {
         automationRuntimeRef.current?.observeScreenText(filtered.visibleText);
-        setLines((currentLines) => [
-          ...currentLines,
-          { kind: "game", text: filtered.visibleText },
-        ]);
+        appendGameOutput(filtered.visibleText);
       }
 
       if (payload.input_mode) {
@@ -1262,7 +1319,7 @@ function ClientApp() {
 
               {openMenu === menu.key && menu.key === "view" && (
                 <div className="dropdown-menu">
-                  <button type="button" className="dropdown-action" onClick={() => { setLines([]); setOpenMenu(null); }}>
+                  <button type="button" className="dropdown-action" onClick={() => { setLines([]); setCommunicationLines([]); communicationLineBufferRef.current = ""; setOpenMenu(null); }}>
                     Clear output
                   </button>
                   <label className="dropdown-check"><input type="checkbox" checked={displayTimestamps} onChange={(event) => saveDisplayTimestamps(event.target.checked)} /> Display timestamps</label>
@@ -1326,14 +1383,52 @@ function ClientApp() {
             </>
           )}
         </div>
-        <section className="text-window">
-          {lines.map((line, index) => (
-            <div key={index} className={`line line-${line.kind}`}>
-              {displayTimestamps && <span className="line-timestamp">[{formatTimestamp(lineTimestampsRef.current[index] ?? (lineTimestampsRef.current[index] = Date.now()))}] </span>}
-              {line.kind === "game" ? renderGameText(line.text) : line.text}
+        <section className="main-text-column" aria-label="Game output">
+          <section
+            className={`communication-panel ${communicationsCollapsed ? "communication-panel-collapsed" : ""}`}
+            aria-label="Communications"
+            style={communicationsCollapsed ? undefined : { height: communicationHeight }}
+          >
+            <div className="communication-panel-header">
+              <strong>Communications</strong>
+              <button
+                type="button"
+                className="communication-collapse-button"
+                onClick={toggleCommunicationsCollapsed}
+                aria-label={`${communicationsCollapsed ? "Expand" : "Collapse"} communications`}
+                title={`${communicationsCollapsed ? "Expand" : "Collapse"} communications`}
+              >{communicationsCollapsed ? "⌄" : "⌃"}</button>
             </div>
-          ))}
-          <div ref={bottomRef} />
+            {!communicationsCollapsed && (
+              <>
+                <div className="communication-panel-content">
+                  {communicationLines.map((line, index) => (
+                    <div key={index} className="line line-game">{renderGameText(line)}</div>
+                  ))}
+                  <div ref={communicationBottomRef} />
+                </div>
+                <div
+                  className="communication-resize-handle"
+                  role="separator"
+                  aria-label="Resize communications panel"
+                  aria-orientation="horizontal"
+                  onPointerDown={startResizingCommunications}
+                  onPointerMove={moveResizingCommunications}
+                  onPointerUp={stopResizingCommunications}
+                  onPointerCancel={stopResizingCommunications}
+                />
+              </>
+            )}
+          </section>
+          <section className="text-window">
+            {lines.map((line, index) => (
+              <div key={index} className={`line line-${line.kind}`}>
+                {displayTimestamps && <span className="line-timestamp">[{formatTimestamp(lineTimestampsRef.current[index] ?? (lineTimestampsRef.current[index] = Date.now()))}] </span>}
+                {line.kind === "game" ? renderGameText(line.text) : line.text}
+              </div>
+            ))}
+            <div ref={bottomRef} />
+          </section>
         </section>
         <div className={`right-sidebar-shell ${rightSidebarCollapsed ? "right-sidebar-shell-collapsed" : ""}`}>
           {rightSidebarCollapsed ? (
