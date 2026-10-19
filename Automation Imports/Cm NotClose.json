@@ -1,0 +1,28 @@
+{
+  "id": 1,
+  "name": "Cm NotClose",
+  "priority": 1,
+  "enabled": true,
+  "runWaitKind": "immediate",
+  "runWaitValue": "",
+  "conditions": [
+    {
+      "id": 1,
+      "kind": "screen-text",
+      "stateName": "",
+      "stateOperator": "at-or-below",
+      "stateValue": "",
+      "value": "is not close"
+    }
+  ],
+  "steps": [
+    {
+      "id": 1,
+      "action": "adt",
+      "waitKind": "busy",
+      "waitValue": ""
+    }
+  ],
+  "afterTrigger": "resume",
+  "switchScriptId": null
+}

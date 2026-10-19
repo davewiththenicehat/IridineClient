@@ -1,0 +1,32 @@
+{
+  "id": 1,
+  "name": "Dual Axe",
+  "steps": [
+    { "id": 1, "action": "ofcht", "waitKind": "busy", "waitValue": "" },
+    { "id": 2, "action": "roch", "waitKind": "busy", "waitValue": "" },
+    { "id": 3, "action": "ofpit", "waitKind": "busy", "waitValue": "" },
+    { "id": 4, "action": "posm", "waitKind": "busy", "waitValue": "" },
+    { "id": 5, "action": "ofcrt", "waitKind": "busy", "waitValue": "" },
+    { "id": 6, "action": "swclt", "waitKind": "busy", "waitValue": "" },
+    { "id": 7, "action": "ofcht", "waitKind": "busy", "waitValue": "" },
+    { "id": 8, "action": "roch", "waitKind": "busy", "waitValue": "" },
+    { "id": 9, "action": "ofpit", "waitKind": "busy", "waitValue": "" },
+    { "id": 10, "action": "onsl", "waitKind": "busy", "waitValue": "" },
+    { "id": 11, "action": "ofcrt", "waitKind": "busy", "waitValue": "" },
+    { "id": 12, "action": "wgt", "waitKind": "busy", "waitValue": "" },
+    { "id": 13, "action": "ofcht", "waitKind": "busy", "waitValue": "" },
+    { "id": 14, "action": "rocht", "waitKind": "busy", "waitValue": "" },
+    { "id": 15, "action": "ofpit", "waitKind": "busy", "waitValue": "" },
+    { "id": 16, "action": "posmt", "waitKind": "busy", "waitValue": "" },
+    { "id": 17, "action": "ofcrt", "waitKind": "busy", "waitValue": "" },
+    { "id": 18, "action": "hct", "waitKind": "busy", "waitValue": "" },
+    { "id": 19, "action": "ofcht", "waitKind": "busy", "waitValue": "" },
+    { "id": 20, "action": "rocht", "waitKind": "busy", "waitValue": "" },
+    { "id": 21, "action": "ofpit", "waitKind": "busy", "waitValue": "" },
+    { "id": 22, "action": "posmt", "waitKind": "busy", "waitValue": "" },
+    { "id": 23, "action": "ofcrt", "waitKind": "busy", "waitValue": "" },
+    { "id": 24, "action": "sucht", "waitKind": "busy", "waitValue": "" }
+  ],
+  "enabledTriggerIds": [],
+  "disableTriggerOnStopIds": []
+}

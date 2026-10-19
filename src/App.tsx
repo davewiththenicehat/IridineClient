@@ -482,38 +482,21 @@ function AiModule({ lines, rawStream }: { lines: OutputLine[]; rawStream: RawStr
   </section>;
 }
 
-function AutomationPreview({ onEdit }: { onEdit: (section: "scripts" | "triggers") => void }) {
-  const [settings, setSettings] = useState(() => loadAutomationSettings().data);
-  const [runningScriptId, setRunningScriptId] = useState<number | null>(null);
-  const [saveError, setSaveError] = useState<string | null>(null);
-
-  useEffect(() => {
-    function reloadSettings(event: StorageEvent) {
-      if (event.key === automationSettingsStorageKey) {
-        setSettings(loadAutomationSettings().data);
-      }
-    }
-    window.addEventListener("storage", reloadSettings);
-    return () => window.removeEventListener("storage", reloadSettings);
-  }, []);
-
-  function toggleTrigger(triggerId: number) {
-    const updatedSettings = {
-      ...settings,
-      triggers: settings.triggers.map((trigger) => trigger.id === triggerId
-        ? { ...trigger, enabled: !trigger.enabled }
-        : trigger),
-    };
-    setSettings(updatedSettings);
-    try {
-      localStorage.setItem(automationSettingsStorageKey, JSON.stringify(updatedSettings));
-      setSaveError(null);
-    } catch (error) {
-      console.error("Could not save trigger state", error);
-      setSaveError("Trigger state could not be saved.");
-    }
-  }
-
+function AutomationPreview({
+  onEdit,
+  settings,
+  status,
+  onStartScript,
+  onStopScript,
+  onToggleTrigger,
+}: {
+  onEdit: (section: "scripts" | "triggers") => void;
+  settings: AutomationSettingsData;
+  status: AutomationRuntimeStatus;
+  onStartScript: (scriptId: number) => void;
+  onStopScript: (scriptId: number) => void;
+  onToggleTrigger: (triggerId: number) => void;
+}) {
   return (
     <section className="automation-preview" aria-label="Automation design preview">
       <section className="automation-group" aria-labelledby="automation-scripts-heading">
@@ -522,7 +505,8 @@ function AutomationPreview({ onEdit }: { onEdit: (section: "scripts" | "triggers
           <button type="button" className="automation-edit-button" onClick={() => onEdit("scripts")}>Edit</button>
         </div>
         {settings.scripts.map((script) => {
-          const isRunning = runningScriptId === script.id;
+          const isRunning = status.scriptId === script.id;
+          const runningStep = isRunning ? status.scriptStep : null;
           return (
             <article className="automation-card" key={script.id}>
               <div className="automation-card-heading">
@@ -535,10 +519,10 @@ function AutomationPreview({ onEdit }: { onEdit: (section: "scripts" | "triggers
                 <button
                   type="button"
                   className="automation-state-button"
-                  onClick={() => setRunningScriptId(isRunning ? null : script.id)}
+                  onClick={() => isRunning ? onStopScript(script.id) : onStartScript(script.id)}
                   aria-label={`${isRunning ? "Stop" : "Start"} ${script.name || "Untitled script"}`}
                 >{isRunning ? "Stop" : "Start"}</button>
-                <span className="automation-running-step">Running step: {isRunning ? "1" : "—"}</span>
+                <span className="automation-running-step">Running step: {runningStep ?? "—"}</span>
               </div>
             </article>
           );
@@ -558,22 +542,36 @@ function AutomationPreview({ onEdit }: { onEdit: (section: "scripts" | "triggers
               <button
                 type="button"
                 className={`automation-trigger-toggle ${trigger.enabled ? "automation-trigger-toggle-enabled" : ""}`}
-                onClick={() => toggleTrigger(trigger.id)}
+                onClick={() => onToggleTrigger(trigger.id)}
                 aria-pressed={trigger.enabled}
               >{trigger.enabled ? "ENABLED" : "DISABLED"}</button>
             </div>
-            {trigger.enabled && <div className="automation-running-step">Running step: —</div>}
+            {trigger.enabled && <div className="automation-running-step">Running step: {status.triggerSteps[trigger.id] ?? "—"}</div>}
           </article>
         ))}
         {settings.triggers.length === 0 && <p className="automation-settings-help">No triggers. Select Edit to add one.</p>}
-        {settings.triggers.length === 0 && <p className="automation-settings-help">No triggers. Select Edit to add one.</p>}
       </section>
-      {saveError && <p className="automation-settings-footer-error" role="alert">{saveError}</p>}
     </section>
   );
 }
 
-function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCollapse }: { side: "left" | "right"; exits: CompassExits; onMove: (direction: CompassDirection) => void; rooms: MapRoom[]; mapExits: MapExit[]; lines: OutputLine[]; rawStream: RawStreamEvent[]; onCollapse?: () => void }) {
+function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCollapse, automation }: {
+  side: "left" | "right";
+  exits: CompassExits;
+  onMove: (direction: CompassDirection) => void;
+  rooms: MapRoom[];
+  mapExits: MapExit[];
+  lines: OutputLine[];
+  rawStream: RawStreamEvent[];
+  onCollapse?: () => void;
+  automation?: {
+    settings: AutomationSettingsData;
+    status: AutomationRuntimeStatus;
+    onStartScript: (scriptId: number) => void;
+    onStopScript: (scriptId: number) => void;
+    onToggleTrigger: (triggerId: number) => void;
+  };
+}) {
   const [rightTab, setRightTab] = useState<"assistant" | "automation">("assistant");
 
   return (
@@ -629,7 +627,16 @@ function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCol
           <div className="sidebar-tab-content">
             {rightTab === "assistant"
               ? <AiModule lines={lines} rawStream={rawStream} />
-              : <AutomationPreview onEdit={openAutomationSettingsWindow} />}
+              : automation
+                ? <AutomationPreview
+                    onEdit={openAutomationSettingsWindow}
+                    settings={automation.settings}
+                    status={automation.status}
+                    onStartScript={automation.onStartScript}
+                    onStopScript={automation.onStopScript}
+                    onToggleTrigger={automation.onToggleTrigger}
+                  />
+                : <p className="automation-settings-help">Automation is unavailable.</p>}
           </div>
         </>
       )}
@@ -694,6 +701,16 @@ function parseStatusValue(value?: string | null): number | null {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
+function parseInsertedCommand(value: string): { command: string; waitKind: "busy" | "seconds"; waitValue: string } | null {
+  const match = value.match(/^\/(?:i|insert)\s+(.+)$/i);
+  if (!match) return null;
+  const secondsMatch = match[1].match(/^(.+?)\s+#(\d+(?:\.\d+)?)\s*$/);
+  if (secondsMatch) {
+    return { command: secondsMatch[1].trim(), waitKind: "seconds", waitValue: secondsMatch[2] };
+  }
+  return { command: match[1].trim(), waitKind: "busy", waitValue: "" };
+}
+
 function ClientApp() {
   const defaultRawFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Raw";
   const defaultScreenFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Screen";
@@ -723,6 +740,14 @@ function ClientApp() {
   const [screenLoggingEnabled, setScreenLoggingEnabled] = useState(() => localStorage.getItem("iridine.screenEnabled") === "true");
   const [rawLoggingEnabled, setRawLoggingEnabled] = useState(() => localStorage.getItem("iridine.rawEnabled") === "true");
   const [inputMode, setInputMode] = useState<InputMode>("command");
+  const [automationSettings, setAutomationSettings] = useState(() => loadAutomationSettings().data);
+  const [automationStatus, setAutomationStatus] = useState<AutomationRuntimeStatus>({
+    scriptId: null,
+    scriptStep: null,
+    triggerSteps: {},
+  });
+  const inputModeRef = useRef(inputMode);
+  const connectionStatusRef = useRef(connectionStatus);
   const [listenerReady, setListenerReady] = useState(false);
   const [compassExits, setCompassExits] = useState<CompassExits>(() => emptyCompassExits());
   const [mapRooms, setMapRooms] = useState<MapRoom[]>([]);
@@ -739,10 +764,94 @@ function ClientApp() {
   const loggedLineCountRef = useRef(0);
   const lineTimestampsRef = useRef<Record<number, number>>({});
   const errorHistoryRefreshRef = useRef(0);
+  const automationRuntimeRef = useRef<AutomationRuntime | null>(null);
+  inputModeRef.current = inputMode;
+  connectionStatusRef.current = connectionStatus;
 
   const activeCharacter = parserSnapshot?.characters.find(
     (character) => character.name === parserSnapshot.active_character,
   ) ?? parserSnapshot?.characters[0];
+
+  async function sendGameCommand(commandToSend: string, source: string, reason: string): Promise<boolean> {
+    if (source === "automation" && (!connectionStatusRef.current?.connected || inputModeRef.current !== "command")) {
+      setLines((currentLines) => [
+        ...currentLines,
+        { kind: "error", text: "Automation stopped because the game is not ready for commands." },
+      ]);
+      return false;
+    }
+    automationRuntimeRef.current?.recordCommandSent(commandToSend);
+    if (source === "automation") {
+      setLines((currentLines) => [...currentLines, { kind: "command", text: `> ${commandToSend}` }]);
+    }
+    try {
+      const result = await invoke<CommandResult>("send_command", {
+        command: commandToSend,
+        source,
+        reason,
+      });
+      setInputMode(result.input_mode);
+      if (result.text) {
+        const filtered = filterServerText(result.text);
+        if (filtered.compassExits) setCompassExits(filtered.compassExits);
+        if (filtered.rooms.length) { setMapRooms(filtered.rooms); setMapExits([]); }
+        if (filtered.exits.length) setMapExits(filtered.exits);
+        if (filtered.visibleText) {
+          automationRuntimeRef.current?.observeScreenText(filtered.visibleText);
+          setLines((currentLines) => [...currentLines, { kind: "game", text: filtered.visibleText }]);
+        }
+      }
+      void refreshConnectionStatus();
+      return true;
+    } catch (error) {
+      if (source === "user") setInputMode("username");
+      setLines((currentLines) => [
+        ...currentLines,
+        { kind: "error", text: `Command error: ${String(error)}` },
+      ]);
+      void refreshConnectionStatus();
+      return false;
+    }
+  }
+
+  if (!automationRuntimeRef.current) {
+    automationRuntimeRef.current = new AutomationRuntime(
+      automationSettings,
+      sendGameCommand,
+      setAutomationStatus,
+      setAutomationSettings,
+      (message) => setLines((currentLines) => [...currentLines, { kind: "error", text: message }]),
+    );
+  }
+
+  useEffect(() => {
+    automationRuntimeRef.current?.updateSettings(automationSettings);
+  }, [automationSettings]);
+
+  useEffect(() => {
+    function reloadAutomationSettings(event: StorageEvent) {
+      if (event.key === automationSettingsStorageKey) {
+        const loaded = loadAutomationSettings();
+        setAutomationSettings(loaded.data);
+        if (loaded.error) {
+          const error = loaded.error;
+          setLines((currentLines) => [...currentLines, { kind: "error", text: error }]);
+        }
+      }
+    }
+    window.addEventListener("storage", reloadAutomationSettings);
+    return () => window.removeEventListener("storage", reloadAutomationSettings);
+  }, []);
+
+  useEffect(() => {
+    const runtime = automationRuntimeRef.current;
+    runtime?.activate();
+    return () => runtime?.dispose();
+  }, []);
+
+  useEffect(() => {
+    automationRuntimeRef.current?.observeCharacter(activeCharacter);
+  }, [activeCharacter]);
 
   function resizeRightSidebar(event: PointerEvent<HTMLDivElement>) {
     event.currentTarget.setPointerCapture(event.pointerId);
@@ -794,6 +903,7 @@ function ClientApp() {
       if (filtered.exits.length) setMapExits(filtered.exits);
 
       if (filtered.visibleText) {
+        automationRuntimeRef.current?.observeScreenText(filtered.visibleText);
         setLines((currentLines) => [
           ...currentLines,
           { kind: "game", text: filtered.visibleText },
@@ -815,6 +925,9 @@ function ClientApp() {
 
     const unlistenRaw = listen<RawStreamEvent>("raw-stream", (event) => {
       setRawStream((current) => [...current, event.payload]);
+      if (event.payload.direction === "Receive") {
+        automationRuntimeRef.current?.observeRawText(event.payload.text);
+      }
     });
     const unlistenAudit = listen<AuditEvent>("audit-event", (event) => {
       setAuditEvents((current) => {
@@ -854,6 +967,9 @@ function ClientApp() {
         const snapshot = await invoke<ParserSnapshot>("get_parser_snapshot");
         if (active) {
           setParserSnapshot(snapshot);
+          const character = snapshot.characters.find((item) => item.name === snapshot.active_character)
+            ?? snapshot.characters[0];
+          automationRuntimeRef.current?.observeCharacter(character);
           hasReportedError = false;
         }
       } catch (error) {
@@ -865,6 +981,9 @@ function ClientApp() {
     };
     void listen<ParserSnapshot>("parser-snapshot", (event) => {
       setParserSnapshot(event.payload);
+      const character = event.payload.characters.find((item) => item.name === event.payload.active_character)
+        ?? event.payload.characters[0];
+      automationRuntimeRef.current?.observeCharacter(character);
     }).then((cleanup) => {
       if (active) unlistenSnapshot = cleanup;
       else cleanup();
@@ -995,35 +1114,18 @@ function ClientApp() {
     setHistoryIndex(null);
     setCommand("");
 
-    try {
-      const result = await invoke<CommandResult>("send_command", {
-        command: trimmed,
-        source: "user",
-        reason: "Command bar submission",
-      });
-
-      setInputMode(result.input_mode);
-
-      if (result.text) {
-        const filtered = filterServerText(result.text);
-        if (filtered.compassExits) setCompassExits(filtered.compassExits);
-        if (filtered.rooms.length) { setMapRooms(filtered.rooms); setMapExits([]); }
-        if (filtered.exits.length) setMapExits(filtered.exits);
-        if (filtered.visibleText) {
-          setLines((currentLines) => [...currentLines, { kind: "game", text: filtered.visibleText }]);
-        }
+    const runtime = automationRuntimeRef.current;
+    const insertion = inputMode === "command" ? parseInsertedCommand(trimmed) : null;
+    if (insertion) {
+      if (runtime?.hasActiveAutomation()) {
+        await runtime.insertCommand(insertion.command, insertion.waitKind, insertion.waitValue);
+      } else {
+        await sendGameCommand(insertion.command, "user", "Inserted command outside automation");
       }
-
-      refreshConnectionStatus();
-    } catch (error) {
-      setInputMode("username");
-
-      setLines((currentLines) => [
-        ...currentLines,
-        { kind: "error", text: `Command error: ${String(error)}` },
-      ]);
-
-      refreshConnectionStatus();
+    } else if (inputMode === "command" && runtime?.hasActiveAutomation()) {
+      await runtime.submitPlayerCommand(trimmed);
+    } else {
+      await sendGameCommand(trimmed, "user", "Command bar submission");
     }
   }
 
@@ -1033,26 +1135,10 @@ function ClientApp() {
       southwest: "sw", west: "w", northwest: "nw", up: "u", down: "d",
     };
     const command = commandByDirection[direction];
-    try {
-      const result = await invoke<CommandResult>("send_command", {
-        command,
-        source: "app",
-        reason: `Compass movement: ${direction}`,
-      });
-      setInputMode(result.input_mode);
-      if (result.text) {
-        const filtered = filterServerText(result.text);
-        if (filtered.compassExits) setCompassExits(filtered.compassExits);
-        if (filtered.rooms.length) { setMapRooms(filtered.rooms); setMapExits([]); }
-        if (filtered.exits.length) setMapExits(filtered.exits);
-        if (filtered.visibleText) {
-          setLines((currentLines) => [...currentLines, { kind: "game", text: filtered.visibleText }]);
-        }
-      }
-      refreshConnectionStatus();
-    } catch (error) {
-      setLines((currentLines) => [...currentLines, { kind: "error", text: `Movement error: ${String(error)}` }]);
-      refreshConnectionStatus();
+    if (automationRuntimeRef.current?.hasActiveAutomation()) {
+      await automationRuntimeRef.current.submitMovementCommand(command, `Compass movement: ${direction}`);
+    } else {
+      await sendGameCommand(command, "app", `Compass movement: ${direction}`);
     }
   }
 
@@ -1271,7 +1357,26 @@ function ClientApp() {
                 onPointerUp={stopResizingRightSidebar}
                 onPointerCancel={stopResizingRightSidebar}
               />
-              <Sidebar side="right" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} onCollapse={() => setRightSidebarCollapsed(true)} />
+              <Sidebar
+                side="right"
+                exits={compassExits}
+                onMove={sendMovement}
+                rooms={mapRooms}
+                mapExits={mapExits}
+                lines={lines}
+                rawStream={rawStream}
+                onCollapse={() => setRightSidebarCollapsed(true)}
+                automation={{
+                  settings: automationSettings,
+                  status: automationStatus,
+                  onStartScript: (scriptId) => automationRuntimeRef.current?.startScript(scriptId),
+                  onStopScript: (scriptId) => automationRuntimeRef.current?.stopScript(scriptId),
+                  onToggleTrigger: (triggerId) => {
+                    const trigger = automationSettings.triggers.find((item) => item.id === triggerId);
+                    if (trigger) automationRuntimeRef.current?.setTriggerEnabled(triggerId, !trigger.enabled);
+                  },
+                }}
+              />
             </>
           )}
         </div>
@@ -1875,8 +1980,8 @@ function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationS
       disableTriggerOnStopIds: script.disableTriggerOnStopIds
         ?? [...script.enabledTriggerIds],
     })),
-    triggers: data.triggers.map((trigger, index) => {
-      return {
+    triggers: data.triggers
+      .map((trigger, index) => ({
         ...trigger,
         priority: trigger.priority ?? index + 1,
         enabled: trigger.enabled ?? false,
@@ -1896,8 +2001,9 @@ function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationS
         ],
         afterTrigger: trigger.afterTrigger ?? "resume",
         switchScriptId: trigger.switchScriptId ?? data.scripts[1]?.id ?? data.scripts[0]?.id ?? null,
-      };
-    }),
+      }))
+      .sort((a, b) => a.priority - b.priority || a.id - b.id)
+      .map((trigger, index) => ({ ...trigger, priority: index + 1 })),
   };
 }
 
@@ -1945,6 +2051,684 @@ function loadAutomationSettings(): { data: AutomationSettingsData; error: string
   } catch (error) {
     console.error("Could not load automation settings", error);
     return { data: createDefaultAutomationSettings(), error: "Saved settings could not be loaded; default settings were loaded." };
+  }
+}
+
+type AutomationRuntimeStatus = {
+  scriptId: number | null;
+  scriptStep: number | null;
+  triggerSteps: Record<number, number>;
+};
+type AutomationRuntimeFrame = {
+  kind: "script" | "trigger";
+  id: number;
+  stepIndex: number;
+  loopCounts: Record<number, number>;
+  waiting: AutomationRuntimeWait | null;
+  sending: boolean;
+};
+type AutomationRuntimeWait = {
+  kind: "pending" | "invalid" | "busy" | "seconds" | "screen-text" | "raw-text";
+  value: string;
+  startSequence: number;
+  deadline: number | null;
+  resolved: boolean;
+  advanceStep: boolean;
+  pattern: RegExp | null;
+};
+type AutomationRuntimeOutput = {
+  sequence: number;
+  direction: "screen" | "raw";
+  text: string;
+};
+type AutomationCommandStatus = "sent" | "duplicate" | "stale" | "failed";
+type AutomationCommandQueueItem = {
+  command: string;
+  source: string;
+  reason: string;
+  priority: boolean;
+  isValid?: () => boolean;
+  onSent?: () => void;
+  resolve: (status: AutomationCommandStatus) => void;
+};
+
+class AutomationRuntime {
+  private settings: AutomationSettingsData;
+  private readonly frames: AutomationRuntimeFrame[] = [];
+  private readonly pendingTriggerIds = new Set<number>();
+  private readonly priorStateMatches = new Map<string, boolean>();
+  private readonly regexCache = new Map<string, RegExp | null>();
+  private readonly outputs: AutomationRuntimeOutput[] = [];
+  private readonly outputBuffers: Record<"screen" | "raw", string> = { screen: "", raw: "" };
+  private readonly commandQueue: AutomationCommandQueueItem[] = [];
+  private lastCommandAt = 0;
+  private readonly recentCommands = new Map<string, number>();
+  private sequence = 0;
+  private pumping = false;
+  private pumpingQueue = false;
+  private wakeTimer: number | undefined;
+  private disposed = false;
+
+  constructor(
+    settings: AutomationSettingsData,
+    private readonly sendCommand: (command: string, source: string, reason: string) => Promise<boolean>,
+    private readonly onStatus: (status: AutomationRuntimeStatus) => void,
+    private readonly onSettingsChange: (settings: AutomationSettingsData) => void,
+    private readonly onError: (message: string) => void,
+  ) {
+    this.settings = settings;
+  }
+
+  hasActiveAutomation() {
+    return this.frames.length > 0;
+  }
+
+  activate() {
+    this.disposed = false;
+    this.wake();
+  }
+
+  updateSettings(settings: AutomationSettingsData) {
+    this.settings = settings;
+    this.pendingTriggerIds.forEach((id) => {
+      if (!settings.triggers.some((trigger) => trigger.id === id && trigger.enabled)) this.pendingTriggerIds.delete(id);
+    });
+    for (let index = this.frames.length - 1; index >= 0; index -= 1) {
+      const frame = this.frames[index];
+      const stillExists = frame.kind === "script"
+        ? settings.scripts.some((script) => script.id === frame.id)
+        : settings.triggers.some((trigger) => trigger.id === frame.id && trigger.enabled);
+      if (!stillExists) this.frames.splice(index, 1);
+    }
+    this.publishStatus();
+    this.wake();
+  }
+
+  startScript(scriptId: number) {
+    const script = this.settings.scripts.find((item) => item.id === scriptId);
+    if (!script) return;
+    const runningScript = this.frames.find((frame) => frame.kind === "script");
+    if (runningScript) this.disableScriptTriggers(runningScript.id);
+    this.frames.length = 0;
+    this.pendingTriggerIds.clear();
+    this.frames.push(this.createFrame("script", scriptId));
+    this.enableScriptTriggers(scriptId);
+    this.publishStatus();
+    this.wake();
+  }
+
+  stopScript(scriptId: number) {
+    this.disableScriptTriggers(scriptId);
+    const index = this.frames.findIndex((frame) => frame.kind === "script" && frame.id === scriptId);
+    if (index !== -1) this.frames.splice(index, 1);
+    this.publishStatus();
+    this.wake();
+  }
+
+  setTriggerEnabled(triggerId: number, enabled: boolean) {
+    const trigger = this.settings.triggers.find((item) => item.id === triggerId);
+    if (!trigger || trigger.enabled === enabled) return;
+    this.commitSettings({
+      ...this.settings,
+      triggers: this.settings.triggers.map((item) => item.id === triggerId ? { ...item, enabled } : item),
+    });
+    if (enabled) {
+      trigger.conditions.forEach((condition) => this.priorStateMatches.set(`${triggerId}:${condition.id}`, false));
+    }
+    this.updateSettings(this.settings);
+    this.wake();
+  }
+
+  submitPlayerCommand(command: string) {
+    return this.enqueueCommand(command, "user", "Command bar submission", true);
+  }
+
+  submitMovementCommand(command: string, reason: string) {
+    return this.enqueueCommand(command, "app", reason, true);
+  }
+
+  recordCommandSent(command: string) {
+    const now = Date.now();
+    const normalized = command.trim().toLowerCase().replace(/\s+/g, " ");
+    this.recentCommands.forEach((timestamp, key) => {
+      if (now - timestamp >= 1000) this.recentCommands.delete(key);
+    });
+    this.lastCommandAt = now;
+    this.recentCommands.set(normalized, now);
+  }
+
+  insertCommand(command: string, waitKind: "busy" | "seconds", waitValue: string) {
+    const frame = this.frames[this.frames.length - 1];
+    if (!frame) return this.submitPlayerCommand(command);
+    if (frame.waiting?.advanceStep) frame.stepIndex += 1;
+    const insertWait: AutomationRuntimeWait = {
+      kind: "pending",
+      value: "",
+      startSequence: this.sequence,
+      deadline: null,
+      resolved: false,
+      advanceStep: false,
+      pattern: null,
+    };
+    frame.waiting = insertWait;
+    this.publishStatus();
+    const sent = this.enqueueCommand(command, "user", "Inserted command in automation", true, undefined, () => {
+      if (!this.frames.includes(frame)) return;
+      frame.waiting = this.createWait(waitKind, waitValue, false);
+      this.publishStatus();
+      this.wake();
+    });
+    void sent.then((status) => {
+      if (status !== "sent" && frame.waiting === insertWait) {
+        frame.waiting = null;
+        this.wake();
+      }
+    });
+    return sent;
+  }
+
+  observeScreenText(text: string) {
+    this.observeOutput("screen", text);
+  }
+
+  observeRawText(text: string) {
+    this.observeOutput("raw", text);
+  }
+
+  observeCharacter(character: CharacterState | undefined) {
+    if (!character) return;
+    for (const trigger of this.settings.triggers) {
+      if (!trigger.enabled) continue;
+      for (const condition of trigger.conditions) {
+        if (condition.kind !== "character-state") continue;
+        const key = `${trigger.id}:${condition.id}`;
+        const matched = this.characterConditionMatches(condition, character);
+        const previous = this.priorStateMatches.get(key) ?? false;
+        this.priorStateMatches.set(key, matched);
+        if (matched && !previous) this.queueTrigger(trigger.id);
+      }
+    }
+    this.wake();
+  }
+
+  dispose() {
+    this.disposed = true;
+    if (this.wakeTimer !== undefined) window.clearTimeout(this.wakeTimer);
+    this.commandQueue.splice(0).forEach((item) => item.resolve("stale"));
+  }
+
+  private createFrame(kind: "script" | "trigger", id: number): AutomationRuntimeFrame {
+    return { kind, id, stepIndex: 0, loopCounts: {}, waiting: null, sending: false };
+  }
+
+  private commitSettings(settings: AutomationSettingsData) {
+    this.settings = settings;
+    this.onSettingsChange(settings);
+    try {
+      localStorage.setItem(automationSettingsStorageKey, JSON.stringify(settings));
+    } catch (error) {
+      console.error("Could not save automation runtime settings", error);
+      this.onError(`Automation settings could not be saved: ${String(error)}`);
+    }
+  }
+
+  private enableScriptTriggers(scriptId: number) {
+    const script = this.settings.scripts.find((item) => item.id === scriptId);
+    if (!script) return;
+    const triggerIds = new Set(script.enabledTriggerIds);
+    if (!triggerIds.size) return;
+    this.commitSettings({
+      ...this.settings,
+      triggers: this.settings.triggers.map((trigger) => triggerIds.has(trigger.id)
+        ? { ...trigger, enabled: true }
+        : trigger),
+    });
+  }
+
+  private disableScriptTriggers(scriptId: number) {
+    const script = this.settings.scripts.find((item) => item.id === scriptId);
+    if (!script || !script.disableTriggerOnStopIds.length) return;
+    const triggerIds = new Set(script.disableTriggerOnStopIds);
+    this.commitSettings({
+      ...this.settings,
+      triggers: this.settings.triggers.map((trigger) => triggerIds.has(trigger.id)
+        ? { ...trigger, enabled: false }
+        : trigger),
+    });
+  }
+
+  private enqueueCommand(
+    command: string,
+    source: string,
+    reason: string,
+    priority: boolean,
+    isValid?: () => boolean,
+    onSent?: () => void,
+  ): Promise<AutomationCommandStatus> {
+    const normalized = command.trim().toLowerCase().replace(/\s+/g, " ");
+    const now = Date.now();
+    this.recentCommands.forEach((timestamp, key) => {
+      if (now - timestamp >= 1000) this.recentCommands.delete(key);
+    });
+    const recent = this.recentCommands.get(normalized);
+    if ((recent !== undefined && now - recent < 1000)
+      || this.commandQueue.some((item) => item.command.trim().toLowerCase().replace(/\s+/g, " ") === normalized
+        && (!item.isValid || item.isValid()))) {
+      return Promise.resolve("duplicate");
+    }
+    return new Promise((resolve) => {
+      const item: AutomationCommandQueueItem = { command, source, reason, priority, isValid, onSent, resolve };
+      if (priority) {
+        const firstAutomationCommand = this.commandQueue.findIndex((queued) => !queued.priority);
+        if (firstAutomationCommand === -1) this.commandQueue.push(item);
+        else this.commandQueue.splice(firstAutomationCommand, 0, item);
+      } else {
+        this.commandQueue.push(item);
+      }
+      void this.processCommandQueue();
+    });
+  }
+
+  private async processCommandQueue() {
+    if (this.pumpingQueue || this.disposed) return;
+    this.pumpingQueue = true;
+    try {
+      while (this.commandQueue.length && !this.disposed) {
+        const delay = Math.max(0, 1200 - (Date.now() - this.lastCommandAt));
+        if (delay > 0) await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
+        const item = this.commandQueue.shift();
+        if (!item) continue;
+        if (item.isValid && !item.isValid()) {
+          item.resolve("stale");
+          continue;
+        }
+        const normalized = item.command.trim().toLowerCase().replace(/\s+/g, " ");
+        const now = Date.now();
+        const lastSameCommand = this.recentCommands.get(normalized);
+        if (lastSameCommand !== undefined && now - lastSameCommand < 1000) {
+          item.resolve("duplicate");
+          continue;
+        }
+        this.lastCommandAt = now;
+        this.recentCommands.set(normalized, now);
+        item.onSent?.();
+        const success = await this.sendCommand(item.command, item.source, item.reason);
+        item.resolve(success ? "sent" : "failed");
+      }
+    } finally {
+      this.pumpingQueue = false;
+      if (this.commandQueue.length && !this.disposed) void this.processCommandQueue();
+    }
+  }
+
+  private observeOutput(direction: "screen" | "raw", text: string) {
+    const priorText = this.outputBuffers[direction];
+    const combinedText = `${priorText}${text}`;
+    const trimLength = Math.max(0, combinedText.length - 4096);
+    const recentText = combinedText.slice(trimLength);
+    const eventBoundary = Math.max(0, priorText.length - trimLength);
+    this.outputBuffers[direction] = recentText;
+    this.sequence += 1;
+    this.outputs.push({ sequence: this.sequence, direction, text });
+    if (this.outputs.length > 200) this.outputs.splice(0, this.outputs.length - 200);
+    this.frames.forEach((frame) => {
+      if (frame.waiting && this.isWaitComplete(frame.waiting)) frame.waiting.resolved = true;
+    });
+    for (const trigger of this.settings.triggers) {
+      if (!trigger.enabled) continue;
+      for (const condition of trigger.conditions) {
+        const relevantDirection = condition.kind === "screen-text" ? "screen"
+          : condition.kind === "raw-text" ? "raw" : null;
+        const matchesBusy = condition.kind === "busy"
+          && direction === "screen"
+          && this.patternMatchesCurrent("you are no longer busy", recentText, eventBoundary, `Trigger "${trigger.name}" condition`);
+        if (matchesBusy || (relevantDirection === direction
+          && this.patternMatchesCurrent(condition.value, recentText, eventBoundary, `Trigger "${trigger.name}" condition`))) {
+          this.queueTrigger(trigger.id);
+          break;
+        }
+      }
+    }
+    this.wake();
+  }
+
+  private patternMatchesCurrent(value: string, text: string, eventBoundary: number, context: string) {
+    if (!value.trim()) return false;
+    const cacheKey = `${value}\0gi`;
+    if (!this.regexCache.has(cacheKey)) {
+      try {
+        this.regexCache.set(cacheKey, new RegExp(value, "gi"));
+      } catch (error) {
+        this.regexCache.set(cacheKey, null);
+        this.onError(`${context} has an invalid regular expression: ${String(error)}`);
+      }
+    }
+    const pattern = this.regexCache.get(cacheKey);
+    if (!pattern) return false;
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(text)) !== null) {
+      if (match.index + match[0].length > eventBoundary) return true;
+      if (match[0].length === 0) pattern.lastIndex += 1;
+    }
+    return false;
+  }
+
+  private characterConditionMatches(condition: AutomationTriggerCondition, character: CharacterState) {
+    const stateValue = condition.stateName === "Health"
+      ? character.health_percent ?? (character.health_current !== null && character.health_max
+        ? (character.health_current / character.health_max) * 100
+        : null)
+      : condition.stateName === "Fatigue"
+        ? character.fatigue_percent
+        : condition.stateName === "Load"
+          ? character.load_lbs
+          : parseStatusValue(character.satiation_status);
+    const threshold = Number(condition.stateValue);
+    if (stateValue === null || !Number.isFinite(stateValue) || !Number.isFinite(threshold)) return false;
+    return condition.stateOperator === "at-or-below" ? stateValue <= threshold : stateValue >= threshold;
+  }
+
+  private queueTrigger(triggerId: number) {
+    if (this.frames.some((frame) => frame.kind === "trigger" && frame.id === triggerId)) return;
+    this.pendingTriggerIds.add(triggerId);
+    this.activatePendingTriggers();
+  }
+
+  private activatePendingTriggers() {
+    const current = this.frames[this.frames.length - 1];
+    const candidates = [...this.pendingTriggerIds]
+      .map((id) => this.settings.triggers.find((trigger) => trigger.id === id && trigger.enabled))
+      .filter((trigger): trigger is AutomationTriggerPreview => trigger !== undefined)
+      .sort((a, b) => a.priority - b.priority || a.id - b.id);
+    const next = candidates.find((trigger) => !current
+      || current.kind === "script"
+      || (current.kind === "trigger"
+        && trigger.priority < (this.settings.triggers.find((item) => item.id === current.id)?.priority ?? Number.MAX_SAFE_INTEGER)));
+    if (!next) return;
+    this.pendingTriggerIds.delete(next.id);
+    const frame = this.createFrame("trigger", next.id);
+    this.frames.push(frame);
+    if (next.runWaitKind !== "immediate") {
+      frame.waiting = this.createWait(next.runWaitKind, next.runWaitValue, false);
+    }
+    this.publishStatus();
+  }
+
+  private createWait(
+    kind: "busy" | "seconds" | "screen-text" | "raw-text",
+    value: string,
+    advanceStep: boolean,
+  ): AutomationRuntimeWait {
+    let pattern: RegExp | null = null;
+    if (kind === "screen-text" || kind === "raw-text") {
+      try {
+        pattern = value.trim() ? new RegExp(value, "i") : null;
+        if (!pattern) {
+          this.onError("Automation text wait requires a pattern.");
+          return this.invalidWait(advanceStep);
+        }
+      } catch (error) {
+        this.onError(`Automation text wait has an invalid regular expression: ${String(error)}`);
+        return this.invalidWait(advanceStep);
+      }
+    }
+    const seconds = Number(value);
+    if (kind === "seconds" && (!value.trim() || !Number.isFinite(seconds) || seconds < 0)) {
+      this.onError("Automation seconds wait requires a nonnegative number.");
+      return this.invalidWait(advanceStep);
+    }
+    return {
+      kind,
+      value,
+      startSequence: this.sequence,
+      deadline: kind === "seconds" && Number.isFinite(seconds)
+        && value.trim() !== ""
+        ? Date.now() + Math.max(0, seconds * 1000)
+        : null,
+      resolved: false,
+      advanceStep,
+      pattern,
+    };
+  }
+
+  private invalidWait(advanceStep: boolean): AutomationRuntimeWait {
+    return {
+      kind: "invalid",
+      value: "",
+      startSequence: this.sequence,
+      deadline: null,
+      resolved: false,
+      advanceStep,
+      pattern: null,
+    };
+  }
+
+  private isWaitComplete(wait: AutomationRuntimeWait) {
+    if (wait.resolved) return true;
+    if (wait.kind === "pending" || wait.kind === "invalid") return false;
+    if (wait.kind === "seconds") return wait.deadline !== null && Date.now() >= wait.deadline;
+    const direction = wait.kind === "raw-text" ? "raw" : "screen";
+    const output = this.outputs
+      .filter((item) => item.sequence > wait.startSequence && item.direction === direction)
+      .map((item) => item.text)
+      .join("");
+    if (wait.kind === "busy") return /you are no longer busy/i.test(output);
+    return wait.pattern?.test(output) === true;
+  }
+
+  private wake() {
+    if (this.disposed) return;
+    this.activatePendingTriggers();
+    this.publishStatus();
+    void this.pump();
+  }
+
+  private async pump() {
+    if (this.pumping || this.disposed) return;
+    this.pumping = true;
+    try {
+      for (let guard = 0; guard < 500 && !this.disposed; guard += 1) {
+        this.removeInvalidFrames();
+        this.activatePendingTriggers();
+        const frame = this.frames[this.frames.length - 1];
+        if (!frame) break;
+        if (frame.waiting) {
+              if (frame.waiting.kind === "invalid") {
+                this.stopInvalidAutomation();
+                break;
+              }
+              if (!this.isWaitComplete(frame.waiting)) break;
+          const wait = frame.waiting;
+          frame.waiting = null;
+          if (wait.advanceStep) frame.stepIndex += 1;
+          this.publishStatus();
+          continue;
+        }
+        if (frame.sending) break;
+        const steps = this.stepsForFrame(frame);
+        if (!steps) {
+          this.frames.pop();
+          continue;
+        }
+        if (frame.stepIndex >= steps.length) {
+          if (frame.kind === "script") {
+            frame.stepIndex = 0;
+            frame.loopCounts = {};
+            if (!steps.some((step) => step.action.trim())) {
+              frame.waiting = this.createWait("seconds", "1", false);
+              continue;
+            }
+            this.publishStatus();
+            continue;
+          }
+          this.finishTrigger(frame);
+          continue;
+        }
+        const step = steps[frame.stepIndex];
+        const nextLoop = steps
+          .map((candidate, index) => ({ candidate, index }))
+          .find(({ candidate, index }) => candidate.waitKind === "loop"
+            && candidate.loopStart !== undefined
+            && candidate.loopEnd !== undefined
+            && steps.some((item) => item.id === candidate.loopEnd)
+            && frame.stepIndex > steps.findIndex((item) => item.id === candidate.loopEnd)
+            && frame.stepIndex < index);
+        if (nextLoop) {
+          frame.stepIndex = nextLoop.index;
+          continue;
+        }
+        if (step.waitKind === "loop") {
+          const repeats = Math.max(0, Math.floor(Number(step.loopCount) || 0));
+          const completed = frame.loopCounts[step.id] ?? 0;
+          const loopStartIndex = step.loopStart === undefined ? -1 : steps.findIndex((item) => item.id === step.loopStart);
+          if (completed < repeats && loopStartIndex !== -1 && step.loopEnd !== undefined) {
+            frame.loopCounts[step.id] = completed + 1;
+            frame.stepIndex = loopStartIndex;
+          } else {
+            delete frame.loopCounts[step.id];
+            frame.stepIndex += 1;
+          }
+          this.publishStatus();
+          continue;
+        }
+        if (!step.action.trim()) {
+          frame.stepIndex += 1;
+          continue;
+        }
+        const waitKind: Exclude<AutomationWaitKind, "loop"> = step.waitKind;
+        frame.sending = true;
+        this.publishStatus();
+        const status = await this.enqueueCommand(
+          step.action.trim(),
+          "automation",
+          `${frame.kind} "${this.nameForFrame(frame)}" step ${step.id}`,
+          false,
+          () => this.frames[this.frames.length - 1] === frame && frame.waiting === null,
+          () => {
+            frame.sending = false;
+            if (frame.waiting?.kind === "pending") {
+              frame.stepIndex += 1;
+            } else {
+              frame.waiting = this.createWait(waitKind, step.waitValue, true);
+            }
+            this.publishStatus();
+          },
+        );
+        frame.sending = false;
+        if (status === "failed") {
+          this.onError(`Automation command failed: ${step.action.trim()}`);
+          this.stopScriptFromRuntime();
+          continue;
+        }
+        if (status === "duplicate" && !frame.waiting) frame.stepIndex += 1;
+        this.publishStatus();
+      }
+    } finally {
+      this.pumping = false;
+      this.publishStatus();
+      this.scheduleWaitWake();
+      if (this.frames.length && !this.frames[this.frames.length - 1].waiting) {
+        window.setTimeout(() => this.wake(), 0);
+      }
+    }
+  }
+
+  private stepsForFrame(frame: AutomationRuntimeFrame) {
+    if (frame.kind === "script") return this.settings.scripts.find((script) => script.id === frame.id)?.steps;
+    return this.settings.triggers.find((trigger) => trigger.id === frame.id)?.steps;
+  }
+
+  private nameForFrame(frame: AutomationRuntimeFrame) {
+    return frame.kind === "script"
+      ? this.settings.scripts.find((script) => script.id === frame.id)?.name ?? "script"
+      : this.settings.triggers.find((trigger) => trigger.id === frame.id)?.name ?? "trigger";
+  }
+
+  private finishTrigger(frame: AutomationRuntimeFrame) {
+    const trigger = this.settings.triggers.find((item) => item.id === frame.id);
+    if (!trigger) {
+      this.frames.pop();
+      return;
+    }
+    const parent = this.frames[this.frames.length - 2];
+    if (parent?.kind === "trigger") {
+      this.frames.pop();
+      return;
+    }
+    if (parent?.kind === "script" && trigger.afterTrigger === "switch" && trigger.switchScriptId !== null) {
+      this.disableScriptTriggers(parent.id);
+      this.frames.pop();
+      const nextScript = this.settings.scripts.find((script) => script.id === trigger.switchScriptId);
+      if (nextScript) {
+        this.frames[this.frames.length - 1] = this.createFrame("script", nextScript.id);
+        this.enableScriptTriggers(nextScript.id);
+      }
+      return;
+    }
+    if (parent?.kind === "script" && trigger.afterTrigger === "stop") {
+      this.disableScriptTriggers(parent.id);
+      this.frames.splice(this.frames.length - 2, 2);
+      return;
+    }
+    this.frames.pop();
+  }
+
+  private removeInvalidFrames() {
+    for (let index = this.frames.length - 1; index >= 0; index -= 1) {
+      const frame = this.frames[index];
+      const valid = frame.kind === "script"
+        ? this.settings.scripts.some((script) => script.id === frame.id)
+        : this.settings.triggers.some((trigger) => trigger.id === frame.id && trigger.enabled);
+      if (!valid) this.frames.splice(index, 1);
+    }
+    this.pendingTriggerIds.forEach((id) => {
+      if (!this.settings.triggers.some((trigger) => trigger.id === id && trigger.enabled)) this.pendingTriggerIds.delete(id);
+    });
+  }
+
+  private stopScriptFromRuntime() {
+    const scriptFrame = this.frames.find((frame) => frame.kind === "script");
+    if (!scriptFrame) {
+      this.frames.length = 0;
+      return;
+    }
+    this.disableScriptTriggers(scriptFrame.id);
+    this.frames.splice(this.frames.indexOf(scriptFrame), 1);
+  }
+
+  private stopInvalidAutomation() {
+    const scriptFrame = this.frames.find((frame) => frame.kind === "script");
+    if (scriptFrame) this.disableScriptTriggers(scriptFrame.id);
+    this.frames.length = 0;
+    this.pendingTriggerIds.clear();
+    this.publishStatus();
+  }
+
+  private scheduleWaitWake() {
+    if (this.wakeTimer !== undefined) window.clearTimeout(this.wakeTimer);
+    const now = Date.now();
+    const deadlines = this.frames
+      .map((frame) => frame.waiting?.deadline)
+      .filter((deadline): deadline is number => deadline !== null && deadline !== undefined && deadline > now);
+    if (!deadlines.length || this.disposed) return;
+    this.wakeTimer = window.setTimeout(() => {
+      this.wakeTimer = undefined;
+      this.wake();
+    }, Math.max(0, Math.min(...deadlines) - Date.now()));
+  }
+
+  private publishStatus() {
+    const script = [...this.frames].reverse().find((frame) => frame.kind === "script");
+    const triggerSteps: Record<number, number> = {};
+    this.frames.forEach((frame) => {
+      if (frame.kind === "trigger") triggerSteps[frame.id] = frame.stepIndex + 1;
+    });
+    this.onStatus({
+      scriptId: script?.id ?? null,
+      scriptStep: script ? script.stepIndex + 1 : null,
+      triggerSteps,
+    });
   }
 }
 
@@ -2383,7 +3167,7 @@ function AutomationSettingsWindow() {
       <header className="raw-window-header">
         <div>
           <div>Scripts and Triggers</div>
-          <small className="automation-settings-subtitle">Display-only design preview · Changes autosave in this browser</small>
+          <small className="automation-settings-subtitle">Configure automation actions and triggers · Changes autosave in this browser</small>
         </div>
       </header>
       <nav className="parser-tabs">
@@ -2783,7 +3567,7 @@ function AutomationSettingsWindow() {
                     checked={selectedTrigger.afterTrigger === "resume"}
                     onChange={() => updateSelectedTrigger((trigger) => ({ ...trigger, afterTrigger: "resume" }))}
                   />
-                  Resume the previously running script
+                  Resume the previously running script or trigger
                 </label>
                 <label className="automation-settings-radio automation-settings-radio-script">
                   <input

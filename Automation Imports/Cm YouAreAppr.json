@@ -1,0 +1,28 @@
+{
+  "id": 1,
+  "name": "Cm YouAreAppr",
+  "priority": 1,
+  "enabled": true,
+  "runWaitKind": "immediate",
+  "runWaitValue": "",
+  "conditions": [
+    {
+      "id": 1,
+      "kind": "screen-text",
+      "stateName": "",
+      "stateOperator": "at-or-below",
+      "stateValue": "",
+      "value": "moves towards you"
+    }
+  ],
+  "steps": [
+    {
+      "id": 1,
+      "action": ".",
+      "waitKind": "busy",
+      "waitValue": ""
+    }
+  ],
+  "afterTrigger": "resume",
+  "switchScriptId": null
+}

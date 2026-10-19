@@ -53,28 +53,36 @@ encumbrance, and lighting. Its meters use ranges of 0–100 except lighting,
 which currently assumes a maximum of 150. Health from `SKOOT 8` is stored separately from absolute
 health points reported by `stats`.
 The right sidebar has **AI Assistant** and **Automation** tabs. The assistant
-is identified as **Local Running AI**. Automation currently shows a
-display-only design preview for scripts and triggers, with a separate
-Scripts and Triggers settings window. Script actions have editable commands
-and next-action conditions for busy text, elapsed seconds, player-screen
-patterns, raw-stream patterns, or looping a selected range of action numbers a
-specified number of additional times. Selecting a loop automatically leaves a
-following blank action row so more actions can be added after the loop. The same
-loop controls are available in trigger action lists. Scripts can be created, renamed, and assigned
-triggers with Add, Edit, and Remove controls; individual scripts and triggers
-can be imported from and exported to JSON. The default folders are
+is identified as **Local Running AI**. Automation runs scripts and enabled
+triggers configured in the separate Scripts and Triggers settings window.
+Script actions have editable commands and next-action conditions for the
+standard busy message, elapsed seconds, player-screen patterns, raw-stream
+patterns, or looping a selected range of action numbers a specified number of
+additional times. Scripts restart at their first action when they reach the
+end. The same action and loop controls are available in trigger action lists.
+Scripts can be created, renamed, and assigned triggers; individual scripts and
+triggers can be imported from and exported to JSON. The default folders are
 `Documents/Iridine Client/Automation/Scripts` and
 `C:\Users\David\Documents\Iridine Client\Automation\Triggers`; settings autosave
 in the browser.
 Each script's trigger assignments include a setting to disable that trigger
-when the script is stopped; pausing a script does not imply stopping it. The
-trigger editor supports multiple character-state, busy-message, and text
-pattern scenarios, trigger action steps, and configurable post-trigger behavior.
-The preview uses live character fatigue to illustrate a trigger; scripts can
-enable associated triggers when started and optionally disable them when stopped. These
-controls remain a local design mockup and are not connected to automation
-execution. Both sidebars can be collapsed to give
-the main output more room and expanded again with their arrow controls.
+when the script is stopped. Starting a script enables its assigned triggers;
+stopping it disables only those configured to be disabled. Enabled triggers
+are evaluated by priority (1 is highest). A higher-priority trigger pauses the
+current script or trigger, then resumes the interrupted automation at its
+pending action when the higher-priority trigger completes. Character-state
+trigger conditions fire when they transition from unmet to met; screen and raw
+text conditions match their configured patterns. Trigger actions can resume,
+switch, or stop the paused script when complete.
+
+While automation is active, player and automation commands share a paced
+queue: commands are sent at least 1.2 seconds apart, duplicate commands within
+one second are coalesced, and player commands are prioritized ahead of pending
+automation actions. To insert a command into the currently active automation,
+use `/i command` (resume after the standard busy message) or `/insert command #5`
+(resume after five seconds). `/i` and `/insert` are equivalent. Both sidebars
+can be collapsed to give the main output more room and expanded again with
+their arrow controls.
 
 After entering the world from the lobby, the client automatically requests
 `stats` on the second centered `*** Login successful` banner. It waits one

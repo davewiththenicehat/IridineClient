@@ -1,0 +1,28 @@
+{
+  "id": 1,
+  "name": "Archery BowIsLoaded",
+  "priority": 1,
+  "enabled": false,
+  "runWaitKind": "immediate",
+  "runWaitValue": "",
+  "conditions": [
+    {
+      "id": 1,
+      "kind": "screen-text",
+      "stateName": "",
+      "stateOperator": "at-or-below",
+      "stateValue": "",
+      "value": "is already loaded."
+    }
+  ],
+  "steps": [
+    {
+      "id": 1,
+      "action": "bst",
+      "waitKind": "busy",
+      "waitValue": ""
+    }
+  ],
+  "afterTrigger": "resume",
+  "switchScriptId": null
+}
