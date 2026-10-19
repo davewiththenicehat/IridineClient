@@ -405,7 +405,7 @@ min-height: 0; }
 .compass-east { top: calc(50% - 17px); right: 3%; }
 .compass-south { bottom: 3%; left: calc(50% - 17px); }
 .compass-west { top: calc(50% - 17px); left: 3%; }
-.compass-direction i { position: absolute; width: 4px; height: 4px; border-radius: 50%; background: #d8b37d; box-shadow: 0 0 5px #d8b37d; }
+.compass-direction i { position: absolute; width: 4px; height: 4px; border-radius: 50%; background: #6fa8d4; box-shadow: 0 0 5px #6fa8d4; }
 .compass-north i { top: -5px; left: 15px; }
 .compass-northeast { top: 15%; right: 15%; }
 .compass-northeast i { top: -2px; right: -3px; }
@@ -432,7 +432,7 @@ min-height: 0; }
 .minimap-lock { fill: #e6ece8; stroke: #111719; stroke-width: .5; }
 .minimap-lock path { fill: none; stroke: #e6ece8; stroke-width: .7; }
 .minimap-empty { fill: #718487; font: 10px Consolas, monospace; }
-.legend-exit { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: #d8b37d; box-shadow: 0 0 6px #d8b37d; }
+.legend-exit { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: #6fa8d4; box-shadow: 0 0 6px #6fa8d4; }
 
 .line {
   margin-bottom: 4px;

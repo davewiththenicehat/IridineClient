@@ -221,7 +221,7 @@ const gameColors: Record<string, string> = {
   averagepurple: "#9370a8",
   averagevioletred: "#c45a7a",
   black: "black",
-  blue: "blue",
+  blue: "#6fa8d4",
   brown: "#a52a2a",
   burlywood: "burlywood",
   cadetblue: "cadetblue",
@@ -265,7 +265,7 @@ const gameColors: Record<string, string> = {
   white: "white",
   yellowgreen: "yellowgreen",
   "#000000": "#000000",
-  "#0020ff": "#0020ff",
+  "#0020ff": "#6fa8d4",
   "#00cd20": "#00cd20",
   "#7cfc00": "#7cfc00",
   "#e12000": "#e12000",
@@ -282,12 +282,14 @@ function colorFromElement(element: Element, inheritedColor: string | undefined) 
   // readable light rendering. Keep this decision here for future themes.
   if (color === "black" || color === "#000000") return "#f2f2f2";
 
+  const mappedColor = gameColors[color];
+  if (mappedColor) return mappedColor;
+
   // TEC normally sends a CSS color value (often a hex code). Accept any
   // browser-valid color so new game colors work without a client update.
   if (CSS.supports("color", color)) return color;
 
-  // Keep aliases for TEC color names that are not standard CSS names.
-  return gameColors[color] ?? inheritedColor;
+  return inheritedColor;
 }
 
 function renderTextNode(node: Node, inheritedColor?: string): ReactNode {
