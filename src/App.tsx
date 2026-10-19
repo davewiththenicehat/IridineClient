@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -10,6 +10,8 @@ type LineKind = "system" | "command" | "game" | "error";
 type InputMode = "command" | "username" | "password";
 
 type OutputLine = {
+  id: number;
+  timestamp_ms: number;
   kind: LineKind;
   text: string;
 };
@@ -164,6 +166,9 @@ const compassDirections: { id: CompassDirection; label: string; short: string }[
 type CompassExits = Record<CompassDirection, boolean>;
 type MapRoom = { x: number; y: number; size: number; color: string };
 type MapExit = { x: number; y: number; direction: string; open: boolean };
+
+const MAX_OUTPUT_LINES = 1000;
+const MAX_RAW_STREAM_EVENTS = 1000;
 
 const roomRecordPattern = /(-?\d+),(-?\d+),(\d+),(#[\da-f]+),(\d+(?:\.\d+)?)/gi;
 const exitRecordPattern = /(-?\d+),(-?\d+),(\w+),(\d+),?/gi;
@@ -365,6 +370,42 @@ function renderGameText(text: string): ReactNode {
     <span key={index}>{renderTextNode(node)}</span>
   ));
 }
+
+const OutputLineView = memo(function OutputLineView({
+  line,
+  displayTimestamps,
+}: {
+  line: OutputLine;
+  displayTimestamps: boolean;
+}) {
+  return (
+    <div className={`line line-${line.kind}`}>
+      {displayTimestamps && <span className="line-timestamp">[{formatTimestamp(line.timestamp_ms)}] </span>}
+      {line.kind === "game" ? renderGameText(line.text) : line.text}
+    </div>
+  );
+});
+
+const CommunicationLineView = memo(function CommunicationLineView({ text }: { text: string }) {
+  return <div className="line line-game">{renderGameText(text)}</div>;
+});
+
+const RawStreamLineView = memo(function RawStreamLineView({
+  entry,
+  timestamps,
+  rawWindow = false,
+}: {
+  entry: RawStreamEvent;
+  timestamps: boolean;
+  rawWindow?: boolean;
+}) {
+  return (
+    <span className={entry.direction === "Receive" ? "raw-receive" : "raw-send"}>
+      {timestamps ? `[${rawWindow ? formatRawTimestamp(entry.timestamp_ms) : formatTimestamp(entry.timestamp_ms)}] ` : ""}
+      {entry.direction}: {entry.text}
+    </span>
+  );
+});
 
 function CompassModule({ exits, onMove }: { exits: CompassExits; onMove: (direction: CompassDirection) => void }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -757,8 +798,8 @@ function ClientApp() {
   const defaultRawFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Raw";
   const defaultScreenFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Screen";
   const [lines, setLines] = useState<OutputLine[]>([
-    { kind: "system", text: "Iridine client started." },
-    { kind: "system", text: "Auto-connecting..." },
+    { id: 1, timestamp_ms: Date.now(), kind: "system", text: "Iridine client started." },
+    { id: 2, timestamp_ms: Date.now(), kind: "system", text: "Auto-connecting..." },
   ]);
   const [communicationLines, setCommunicationLines] = useState<string[]>([]);
   const [communicationHeight, setCommunicationHeight] = useState(() => {
@@ -817,12 +858,25 @@ function ClientApp() {
   const textWindowRef = useRef<HTMLElement | null>(null);
   const communicationBottomRef = useRef<HTMLDivElement | null>(null);
   const autoConnectStartedRef = useRef(false);
-  const loggedLineCountRef = useRef(0);
-  const lineTimestampsRef = useRef<Record<number, number>>({});
+  const nextOutputLineIdRef = useRef(3);
   const errorHistoryRefreshRef = useRef(0);
   const automationRuntimeRef = useRef<AutomationRuntime | null>(null);
   inputModeRef.current = inputMode;
   connectionStatusRef.current = connectionStatus;
+
+  function appendOutputLines(newLines: { kind: LineKind; text: string }[]) {
+    if (newLines.length === 0) return;
+    const timestamp_ms = Date.now();
+    const entries = newLines.map((line) => ({
+      ...line,
+      id: nextOutputLineIdRef.current++,
+      timestamp_ms,
+    }));
+    setLines((currentLines) => [...currentLines, ...entries].slice(-MAX_OUTPUT_LINES));
+    entries.forEach((line) => {
+      void invoke("append_screen_log", { text: screenLogText(line) });
+    });
+  }
 
   function updateMapData(filtered: ReturnType<typeof filterServerText>) {
     if (filtered.roomPayload !== null) {
@@ -849,15 +903,12 @@ function ClientApp() {
 
   async function sendGameCommand(commandToSend: string, source: string, reason: string): Promise<boolean> {
     if (source === "automation" && (!connectionStatusRef.current?.connected || inputModeRef.current !== "command")) {
-      setLines((currentLines) => [
-        ...currentLines,
-        { kind: "error", text: "Automation stopped because the game is not ready for commands." },
-      ]);
+      appendOutputLines([{ kind: "error", text: "Automation stopped because the game is not ready for commands." }]);
       return false;
     }
     automationRuntimeRef.current?.recordCommandSent(commandToSend);
     if (source === "automation") {
-      setLines((currentLines) => [...currentLines, { kind: "command", text: `> ${commandToSend}` }]);
+      appendOutputLines([{ kind: "command", text: `> ${commandToSend}` }]);
     }
     try {
       const result = await invoke<CommandResult>("send_command", {
@@ -879,17 +930,14 @@ function ClientApp() {
       return true;
     } catch (error) {
       if (source === "user") setInputMode("username");
-      setLines((currentLines) => [
-        ...currentLines,
-        { kind: "error", text: `Command error: ${String(error)}` },
-      ]);
+      appendOutputLines([{ kind: "error", text: `Command error: ${String(error)}` }]);
       void refreshConnectionStatus();
       return false;
     }
   }
 
   function appendGameOutput(text: string) {
-    setLines((currentLines) => [...currentLines, { kind: "game", text }]);
+    appendOutputLines([{ kind: "game", text }]);
     const pendingText = communicationLineBufferRef.current + text;
     const completeLines = pendingText.split(/\r\n|\n|\r/);
     communicationLineBufferRef.current = completeLines.pop() ?? "";
@@ -905,7 +953,7 @@ function ClientApp() {
       sendGameCommand,
       setAutomationStatus,
       setAutomationSettings,
-      (message) => setLines((currentLines) => [...currentLines, { kind: "error", text: message }]),
+      (message) => appendOutputLines([{ kind: "error", text: message }]),
     );
   }
 
@@ -920,7 +968,7 @@ function ClientApp() {
         setAutomationSettings(loaded.data);
         if (loaded.error) {
           const error = loaded.error;
-          setLines((currentLines) => [...currentLines, { kind: "error", text: error }]);
+          appendOutputLines([{ kind: "error", text: error }]);
         }
       }
     }
@@ -1046,9 +1094,8 @@ function ClientApp() {
       unlisten = cleanup;
       setListenerReady(true);
     });
-
     const unlistenRaw = listen<RawStreamEvent>("raw-stream", (event) => {
-      setRawStream((current) => [...current, event.payload]);
+      setRawStream((current) => [...current, event.payload].slice(-MAX_RAW_STREAM_EVENTS));
       if (event.payload.direction === "Receive") {
         automationRuntimeRef.current?.observeRawText(event.payload.text);
       }
@@ -1060,14 +1107,11 @@ function ClientApp() {
       });
     });
     const unlistenActionError = listen<string>("action-history-error", (event) => {
-      setLines((currentLines) => [...currentLines, { kind: "error", text: `Action history error: ${event.payload}` }]);
+      appendOutputLines([{ kind: "error", text: `Action history error: ${event.payload}` }]);
     });
     const unlistenAuditError = listen<string>("audit-error", (event) => {
       setAuditError(event.payload);
-      setLines((currentLines) => [
-        ...currentLines,
-        { kind: "error", text: `Audit history error: ${event.payload}` },
-      ]);
+      appendOutputLines([{ kind: "error", text: `Audit history error: ${event.payload}` }]);
     });
 
     return () => {
@@ -1134,15 +1178,10 @@ function ClientApp() {
   }, [rawLoggingEnabled, screenLoggingEnabled, rawTimestamps, screenLogTimestamps, rawFolder, screenFolder]);
 
   useEffect(() => {
-    if (lines.length < loggedLineCountRef.current) {
-      loggedLineCountRef.current = 0;
-    }
-    const newLines = lines.slice(loggedLineCountRef.current);
-    newLines.forEach((line) => {
+    lines.forEach((line) => {
       void invoke("append_screen_log", { text: screenLogText(line) });
     });
-    loggedLineCountRef.current = lines.length;
-  }, [lines]);
+  }, []);
 
   useEffect(() => {
     if (!listenerReady) return;
@@ -1158,18 +1197,12 @@ function ClientApp() {
       setConnectionStatus(status);
       setInputMode(status.input_mode);
 
-      setLines((currentLines) => [
-        ...currentLines,
-        {
-          kind: status.connected ? "system" : "error",
-          text: status.message,
-        },
-      ]);
+      appendOutputLines([{
+        kind: status.connected ? "system" : "error",
+        text: status.message,
+      }]);
     } catch (error) {
-      setLines((currentLines) => [
-        ...currentLines,
-        { kind: "error", text: `Connection error: ${String(error)}` },
-      ]);
+      appendOutputLines([{ kind: "error", text: `Connection error: ${String(error)}` }]);
     }
   }
 
@@ -1179,10 +1212,7 @@ function ClientApp() {
       setConnectionStatus(status);
       setInputMode(status.input_mode);
     } catch (error) {
-      setLines((currentLines) => [
-        ...currentLines,
-        { kind: "error", text: `Status error: ${String(error)}` },
-      ]);
+      appendOutputLines([{ kind: "error", text: `Status error: ${String(error)}` }]);
     }
   }
 
@@ -1191,18 +1221,12 @@ function ClientApp() {
       const status = await invoke<ConnectionStatus>("reconnect_to_game");
       setConnectionStatus(status);
       setInputMode(status.input_mode);
-      setLines((currentLines) => [
-        ...currentLines,
-        {
-          kind: status.connected ? "system" : "error",
-          text: status.message,
-        },
-      ]);
+      appendOutputLines([{
+        kind: status.connected ? "system" : "error",
+        text: status.message,
+      }]);
     } catch (error) {
-      setLines((currentLines) => [
-        ...currentLines,
-        { kind: "error", text: `Reconnect error: ${String(error)}` },
-      ]);
+      appendOutputLines([{ kind: "error", text: `Reconnect error: ${String(error)}` }]);
     }
   }
 
@@ -1220,15 +1244,9 @@ function ClientApp() {
     }
 
     if (inputMode !== "password") {
-      setLines((currentLines) => [
-        ...currentLines,
-        { kind: "command", text: `> ${trimmed}` },
-      ]);
+      appendOutputLines([{ kind: "command", text: `> ${trimmed}` }]);
     } else {
-      setLines((currentLines) => [
-        ...currentLines,
-        { kind: "command", text: "> ********" },
-      ]);
+      appendOutputLines([{ kind: "command", text: "> ********" }]);
     }
 
     if (inputMode === "command") {
@@ -1340,12 +1358,6 @@ function ClientApp() {
         setAuditError(`Could not refresh errors: ${String(error)}`);
       }
     }
-  }
-
-  function formatTimestamp(timestamp: number) {
-    const date = new Date(timestamp);
-    const base = date.toISOString().replace("T", " ").replace("Z", "");
-    return base;
   }
 
   return (
@@ -1483,7 +1495,7 @@ function ClientApp() {
               <>
                 <div className="communication-panel-content">
                   {communicationLines.map((line, index) => (
-                    <div key={index} className="line line-game">{renderGameText(line)}</div>
+                    <CommunicationLineView key={index} text={line} />
                   ))}
                   <div ref={communicationBottomRef} />
                 </div>
@@ -1504,11 +1516,8 @@ function ClientApp() {
             className="text-window"
             ref={textWindowRef}
           >
-            {lines.map((line, index) => (
-              <div key={index} className={`line line-${line.kind}`}>
-                {displayTimestamps && <span className="line-timestamp">[{formatTimestamp(lineTimestampsRef.current[index] ?? (lineTimestampsRef.current[index] = Date.now()))}] </span>}
-                {line.kind === "game" ? renderGameText(line.text) : line.text}
-              </div>
+            {lines.map((line) => (
+              <OutputLineView key={line.id} line={line} displayTimestamps={displayTimestamps} />
             ))}
           </section>
         </section>
@@ -1596,15 +1605,13 @@ function ClientApp() {
           <div className="raw-window-header">
             <span>Raw Stream</span>
             <div className="raw-window-actions">
-              <button type="button" onClick={() => navigator.clipboard.writeText(rawStream.map((entry) => `${entry.direction}: ${entry.text}`).join(""))}>Copy all</button>
+              <button type="button" onClick={() => navigator.clipboard.writeText(rawStream.map((entry) => `${entry.direction}: ${entry.text}`).join(""))}>Copy recent</button>
               <button type="button" onClick={() => setRawStream([])}>Clear</button>
               <button type="button" onClick={() => setShowRawStream(false)}>Close</button>
             </div>
           </div>
           <pre className="raw-content">{rawStream.map((entry, index) => (
-            <span key={index} className={entry.direction === "Receive" ? "raw-receive" : "raw-send"}>
-              {rawTimestamps ? `[${formatTimestamp(entry.timestamp_ms)}] ` : ""}{entry.direction}: {entry.text}
-            </span>
+            <RawStreamLineView key={`${entry.timestamp_ms}-${entry.direction}-${index}`} entry={entry} timestamps={rawTimestamps} />
           ))}</pre>
         </section>
       )}
@@ -1699,9 +1706,11 @@ function RawStreamWindow() {
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
-    invoke<RawStreamEvent[]>("get_raw_history").then((history) => setEntries(history)).catch(() => undefined);
+    invoke<RawStreamEvent[]>("get_raw_history")
+      .then((history) => setEntries(history.slice(-MAX_RAW_STREAM_EVENTS)))
+      .catch((error) => console.error("Could not load raw stream history:", error));
     listen<RawStreamEvent>("raw-stream", (event) => {
-      setEntries((current) => [...current, event.payload]);
+      setEntries((current) => [...current, event.payload].slice(-MAX_RAW_STREAM_EVENTS));
     }).then((unlisten) => { cleanup = unlisten; });
     return () => cleanup?.();
   }, []);
@@ -1719,14 +1728,12 @@ function RawStreamWindow() {
         <div className="raw-window-actions">
           <label className="raw-window-toggle"><input type="checkbox" checked={timestamps} onChange={(event) => setTimestamps(event.target.checked)} /> Timestamps</label>
           <label className="raw-window-toggle"><input type="checkbox" checked={autoScroll} onChange={(event) => setAutoScroll(event.target.checked)} /> Autoscrolling</label>
-          <button type="button" onClick={() => navigator.clipboard.writeText(entries.map((entry) => `${entry.direction}: ${entry.text}`).join(""))}>Copy all</button>
+          <button type="button" onClick={() => navigator.clipboard.writeText(entries.map((entry) => `${entry.direction}: ${entry.text}`).join(""))}>Copy recent</button>
           <button type="button" onClick={() => setEntries([])}>Clear</button>
         </div>
       </header>
       <pre ref={rawContentRef} className="raw-content">{entries.map((entry, index) => (
-        <span key={index} className={entry.direction === "Receive" ? "raw-receive" : "raw-send"}>
-          {timestamps ? `[${formatRawTimestamp(entry.timestamp_ms)}] ` : ""}{entry.direction}: {entry.text}
-        </span>
+        <RawStreamLineView key={`${entry.timestamp_ms}-${entry.direction}-${index}`} entry={entry} timestamps={timestamps} rawWindow />
       ))}</pre>
     </main>
   );
@@ -1858,6 +1865,10 @@ function ActionHistoryWindow() {
 }
 
 function formatRawTimestamp(timestamp: number) {
+  return new Date(timestamp).toISOString().replace("T", " ").replace("Z", "");
+}
+
+function formatTimestamp(timestamp: number) {
   return new Date(timestamp).toISOString().replace("T", " ").replace("Z", "");
 }
 

@@ -22,6 +22,11 @@ This history is separate from the optional Raw Text Logging and Play Text
 Logging settings.
 Password input and the generated login hash are not included.
 
+The live screen keeps the latest 1,000 output entries, and the raw stream
+view keeps the latest 1,000 traffic events, to keep long-running sessions
+responsive. When enabled, Play Text Logging and Raw Text Logging continue to
+write the full session to disk.
+
 ## Parser and character state (Phase 3)
 
 Use **Tools → Character State** to inspect structured events and the
