@@ -304,7 +304,7 @@ const gameColors: Record<string, string> = {
   yellowgreen: "yellowgreen",
   "#000000": "#000000",
   "#0020ff": "#6fa8d4",
-  "#00cd20": "#00cd20",
+  "#00cd20": "#6fa8d4",
   "#7cfc00": "#7cfc00",
   "#e12000": "#e12000",
   "#ff9b00": "#ff9b00",
