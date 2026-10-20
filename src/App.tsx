@@ -65,6 +65,7 @@ type ActionRecord = {
   busyStartedAtMs: number | null;
   busyEndedAtMs: number | null;
   busyDurationMs: number | null;
+  postAttackMomentum?: number | null;
   outcome: {
     success: number | null;
     roll: number | null;
@@ -1964,6 +1965,7 @@ function ActionHistoryWindow() {
               <span>{record.outcome.hit === null ? "Outcome pending" : record.outcome.hit ? "Hit" : "Miss"}</span>
               {record.outcome.success !== null && <span>Success {record.outcome.success}</span>}
               {record.outcome.roll !== null && <span>Roll {record.outcome.roll}</span>}
+              {record.postAttackMomentum != null && <span>Momentum {record.postAttackMomentum}/5</span>}
               {record.outcome.crit && <span>Critical</span>}
               {record.outcome.causedBleeding && <span>Bleeding</span>}
               {record.outcome.causedStun && <span>Stun</span>}
@@ -1979,7 +1981,7 @@ function ActionHistoryWindow() {
             ))}
             <details>
               <summary>Action details</summary>
-              <pre>{JSON.stringify({ outcome: record.outcome, stateBefore: record.stateBefore, stateAfter: record.stateAfter, events: record.events, commandId: record.commandId, busyStartedAtMs: record.busyStartedAtMs, busyEndedAtMs: record.busyEndedAtMs }, null, 2)}</pre>
+              <pre>{JSON.stringify({ outcome: record.outcome, postAttackMomentum: record.postAttackMomentum, stateBefore: record.stateBefore, stateAfter: record.stateAfter, events: record.events, commandId: record.commandId, busyStartedAtMs: record.busyStartedAtMs, busyEndedAtMs: record.busyEndedAtMs }, null, 2)}</pre>
             </details>
           </article>
         ))}

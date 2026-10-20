@@ -67,6 +67,8 @@ struct ActionRecord {
     busy_started_at_ms: Option<i64>,
     busy_ended_at_ms: Option<i64>,
     busy_duration_ms: Option<i64>,
+    #[serde(default)]
+    post_attack_momentum: Option<u8>,
     outcome: ActionOutcome,
     state_before: serde_json::Value,
     state_after: Option<serde_json::Value>,
@@ -186,6 +188,7 @@ struct ParserState {
     active_action: Option<ActionRecord>,
     action_updates: Vec<ActionRecord>,
     offensive_color: Option<String>,
+    dual_axes_momentum: Option<u8>,
 }
 
 #[derive(Deserialize)]
@@ -1096,11 +1099,18 @@ fn make_action_record(
         busy_started_at_ms: None,
         busy_ended_at_ms: None,
         busy_duration_ms: None,
+        post_attack_momentum: None,
         outcome: ActionOutcome::default(),
         state_before: pending.state_before,
         state_after: None,
         events: vec!["command.sent".to_string()],
         status: "sent".to_string(),
+    }
+}
+
+fn set_action_momentum(action: &mut ActionRecord, momentum: Option<u8>) {
+    if action.action_type.starts_with("dual_axes.") {
+        action.post_attack_momentum = momentum;
     }
 }
 
@@ -1128,7 +1138,8 @@ fn begin_action_command(
             parser.action_updates.push(previous);
         }
         parser.pending_command = Some(pending.clone());
-        let record = make_action_record(pending, action_name, action_type);
+        let mut record = make_action_record(pending, action_name, action_type);
+        set_action_momentum(&mut record, parser.dual_axes_momentum);
         parser.action_updates.push(record.clone());
         parser.active_action = Some(record);
     } else if parser.active_action.is_none() {
@@ -1439,6 +1450,7 @@ fn ensure_action_for_result(
                 })
             };
             let mut action = make_action_record(pending, name, kind);
+            set_action_momentum(&mut action, parser.dual_axes_momentum);
             if result_kind == "combat.defense" {
                 action.target = action.character.clone();
             }
@@ -1465,6 +1477,7 @@ fn ensure_action_for_busy_start(parser: &mut ParserState, line: &str, timestamp_
             let (action_name, action_type) = dual_axes_action(&pending.command)
                 .unwrap_or(("Unclassified Action", "action.unclassified"));
             let mut action = make_action_record(pending, action_name, action_type);
+            set_action_momentum(&mut action, parser.dual_axes_momentum);
             action.status = "busy".to_string();
             parser.action_updates.push(action.clone());
             parser.active_action = Some(action);
@@ -1492,6 +1505,34 @@ fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_res
     }
     if synthetic_defense {
         parser.active_action = None;
+    }
+}
+
+fn update_dual_axes_momentum(parser: &mut ParserState, line: &str) {
+    let lower = line.to_lowercase();
+    let new_momentum = if lower.contains("you feel the weight of your axes settle into an alternating rhythm") {
+        Some(1)
+    } else if lower.contains("the heavy axe heads swing smoothly into a continuous rotation") {
+        Some(2)
+    } else if lower.contains("the rotational cadence quickens, your shoulders driving each recovery") {
+        Some(3)
+    } else if lower.contains("centrifugal force pulls your strikes forward in rapid, heavy succession") {
+        Some(4)
+    } else if lower.contains("your axes flow in a seamless, relentless cycle of momentum") {
+        Some(5)
+    } else if lower.contains("you exhaust the rotational momentum of your axes, settling back into balance") {
+        Some(0)
+    } else if lower.contains("you channel the momentum of your axes into the strike, releasing the rotational build") {
+        parser.dual_axes_momentum.map(|momentum| momentum.saturating_sub(2))
+    } else if lower.contains("repeating your strike breaks the cadence, stalling your momentum") {
+        parser.dual_axes_momentum
+    } else {
+        return;
+    };
+    parser.dual_axes_momentum = new_momentum;
+    if let Some(action) = parser.active_action.as_mut() {
+        set_action_momentum(action, new_momentum);
+        parser.action_updates.push(action.clone());
     }
 }
 
@@ -1543,6 +1584,7 @@ fn push_parser_event(
                 let (action_name, action_type) = dual_axes_action(&pending.command)
                     .unwrap_or(("Unclassified Action", "action.unclassified"));
                 let mut action = make_action_record(pending, action_name, action_type);
+                set_action_momentum(&mut action, parser.dual_axes_momentum);
                 action.busy_started_at_ms = Some(timestamp_ms);
                 action.status = "busy".to_string();
                 parser.action_updates.push(action.clone());
@@ -1941,6 +1983,7 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
     } else {
         None
     };
+    update_dual_axes_momentum(parser, &line);
     update_active_action_line(parser, &line, action_result.is_some());
 
     if let Some(load) = lower
@@ -4359,6 +4402,45 @@ mod tests {
             action.busy_duration_ms.unwrap()
         );
         assert!(serialized.get("message").is_none());
+    }
+
+    #[test]
+    fn records_post_attack_dual_axes_momentum() {
+        let parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some("Launrentinus Aelius".to_string()),
+            offensive_color: Some("#00cd20".to_string()),
+            ..ParserState::default()
+        }));
+
+        begin_action_command(&parser, "command_momentum_1", "offchop dummy").unwrap();
+        {
+            let mut parser = parser.lock().unwrap();
+            process_input_chunk(
+                &mut parser,
+                "<font color=\"#00CD20\">[Success: 22, Roll: 31] You pivot and chop into a dummy.</font>\rThe rotational cadence quickens, your shoulders driving each recovery.\rYou are no longer busy.\r",
+            );
+        }
+        {
+            let parser = parser.lock().unwrap();
+            let action = parser.action_updates.last().unwrap();
+            assert_eq!(action.post_attack_momentum, Some(3));
+            assert_eq!(parser.dual_axes_momentum, Some(3));
+        }
+
+        begin_action_command(&parser, "command_momentum_2", "sweepcleave dummy").unwrap();
+        {
+            let mut parser = parser.lock().unwrap();
+            process_input_chunk(
+                &mut parser,
+                "<font color=\"#00CD20\">[Success: 22, Roll: 31] You sweep your axe into a dummy.</font>\rYou channel the momentum of your axes into the strike, releasing the rotational build.\rYou are no longer busy.\r",
+            );
+        }
+
+        let parser = parser.lock().unwrap();
+        let action = parser.action_updates.last().unwrap();
+        assert_eq!(action.post_attack_momentum, Some(1));
+        let serialized = serde_json::to_value(action).unwrap();
+        assert_eq!(serialized["postAttackMomentum"], 1);
     }
 
     #[test]
