@@ -3706,6 +3706,13 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::CloseRequested { .. })
+            {
+                window.app_handle().exit(0);
+            }
+        })
         .manage(ClientState {
             stream: Arc::new(Mutex::new(None)),
             connection_generation: Arc::new(AtomicU64::new(0)),

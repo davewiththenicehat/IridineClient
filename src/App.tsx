@@ -655,7 +655,7 @@ function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCol
     onToggleTrigger: (triggerId: number) => void;
   };
 }) {
-  const [rightTab, setRightTab] = useState<"assistant" | "automation">("assistant");
+  const [rightTab, setRightTab] = useState<"assistant" | "automation">("automation");
 
   return (
     <aside className={`sidebar sidebar-${side}`}>
