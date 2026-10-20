@@ -726,6 +726,7 @@ min-height: 0; }
 
 .raw-window-page .raw-content {
   min-height: 0;
+  overflow-anchor: none;
 }
 
 .raw-window-toggle {

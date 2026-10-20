@@ -1703,6 +1703,7 @@ function RawStreamWindow() {
   const [timestamps, setTimestamps] = useState(false);
   const [autoScroll, setAutoScroll] = useState(true);
   const rawContentRef = useRef<HTMLPreElement | null>(null);
+  const scrollTopRef = useRef(0);
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -1715,9 +1716,15 @@ function RawStreamWindow() {
     return () => cleanup?.();
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    const content = rawContentRef.current;
+    if (!content) return;
+
     if (autoScroll) {
-      rawContentRef.current?.scrollTo({ top: rawContentRef.current.scrollHeight });
+      content.scrollTop = content.scrollHeight;
+      scrollTopRef.current = content.scrollTop;
+    } else {
+      content.scrollTop = scrollTopRef.current;
     }
   }, [entries, autoScroll]);
 
@@ -1732,7 +1739,11 @@ function RawStreamWindow() {
           <button type="button" onClick={() => setEntries([])}>Clear</button>
         </div>
       </header>
-      <pre ref={rawContentRef} className="raw-content">{entries.map((entry, index) => (
+      <pre
+        ref={rawContentRef}
+        className="raw-content"
+        onScroll={(event) => { scrollTopRef.current = event.currentTarget.scrollTop; }}
+      >{entries.map((entry, index) => (
         <RawStreamLineView key={`${entry.timestamp_ms}-${entry.direction}-${index}`} entry={entry} timestamps={timestamps} rawWindow />
       ))}</pre>
     </main>
