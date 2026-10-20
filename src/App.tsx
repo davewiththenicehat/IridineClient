@@ -801,6 +801,7 @@ function ClientApp() {
     { id: 1, timestamp_ms: Date.now(), kind: "system", text: "Iridine client started." },
     { id: 2, timestamp_ms: Date.now(), kind: "system", text: "Auto-connecting..." },
   ]);
+  const [transcriptAtBottom, setTranscriptAtBottom] = useState(true);
   const [communicationLines, setCommunicationLines] = useState<string[]>([]);
   const [communicationHeight, setCommunicationHeight] = useState(() => {
     const stored = Number(localStorage.getItem("iridine.communicationHeight"));
@@ -856,6 +857,8 @@ function ClientApp() {
   const communicationLineBufferRef = useRef("");
 
   const textWindowRef = useRef<HTMLElement | null>(null);
+  const transcriptAtBottomRef = useRef(true);
+  const currentEventsRef = useRef<HTMLDivElement | null>(null);
   const communicationBottomRef = useRef<HTMLDivElement | null>(null);
   const autoConnectStartedRef = useRef(false);
   const nextOutputLineIdRef = useRef(3);
@@ -1046,8 +1049,16 @@ function ClientApp() {
 
   useLayoutEffect(() => {
     const container = textWindowRef.current;
-    if (container) container.scrollTop = container.scrollHeight;
+    if (container && transcriptAtBottomRef.current) {
+      container.scrollTop = container.scrollHeight;
+    }
   }, [lines]);
+
+  useLayoutEffect(() => {
+    if (!transcriptAtBottom && currentEventsRef.current) {
+      currentEventsRef.current.scrollTop = currentEventsRef.current.scrollHeight;
+    }
+  }, [lines, transcriptAtBottom]);
 
   useEffect(() => {
     communicationBottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -1515,11 +1526,29 @@ function ClientApp() {
           <section
             className="text-window"
             ref={textWindowRef}
+            onScroll={(event) => {
+              const container = event.currentTarget;
+              const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight <= 4;
+              if (transcriptAtBottomRef.current !== atBottom) {
+                transcriptAtBottomRef.current = atBottom;
+                setTranscriptAtBottom(atBottom);
+              }
+            }}
           >
             {lines.map((line) => (
               <OutputLineView key={line.id} line={line} displayTimestamps={displayTimestamps} />
             ))}
           </section>
+          {!transcriptAtBottom && (
+            <section className="current-events-panel" aria-label="Current Events">
+              <div className="current-events-header">Current Events</div>
+              <div className="current-events-content" ref={currentEventsRef}>
+                {lines.slice(-10).map((line) => (
+                  <OutputLineView key={line.id} line={line} displayTimestamps={displayTimestamps} />
+                ))}
+              </div>
+            </section>
+          )}
         </section>
         <div className={`right-sidebar-shell ${rightSidebarCollapsed ? "right-sidebar-shell-collapsed" : ""}`}>
           {rightSidebarCollapsed ? (

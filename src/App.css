@@ -41,6 +41,7 @@ body {
 }
 
 .main-text-column {
+  position: relative;
   display: flex;
   min-width: 0;
   min-height: 0;
@@ -113,6 +114,40 @@ body {
 
 .communication-resize-handle:hover {
   background: #38534e;
+}
+
+.current-events-panel {
+  position: absolute;
+  z-index: 1;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  display: flex;
+  max-height: min(240px, 45%);
+  flex-direction: column;
+  border: 1px solid #30383b;
+  background: #141718;
+}
+
+.current-events-header {
+  flex: 0 0 auto;
+  border-bottom: 1px solid #30383b;
+  padding: 5px 12px;
+  color: #a9c2bb;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+
+.current-events-content {
+  min-height: 0;
+  overflow: auto;
+  padding: 5px 12px;
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .sidebar {
