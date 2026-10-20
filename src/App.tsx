@@ -169,9 +169,43 @@ type MapExit = { x: number; y: number; direction: string; open: boolean };
 
 const MAX_OUTPUT_LINES = 1000;
 const MAX_RAW_STREAM_EVENTS = 1000;
+const MOMENTUM_STATUS_TIMEOUT_MS = 2 * 60 * 1000;
+const momentumBuildingCommands = new Set([
+  "offchop", "ofch", "ofcht",
+  "offpivot", "ofpit",
+  "rotchop", "roch", "rocht",
+  "offcrush", "ofcrt",
+  "onslaught", "onsl",
+  "pollsmash", "posm",
+]);
 
 const roomRecordPattern = /(-?\d+),(-?\d+),(\d+),(#[\da-f]+),(\d+(?:\.\d+)?)/gi;
 const exitRecordPattern = /(-?\d+),(-?\d+),(\w+),(\d+),?/gi;
+
+function isMomentumBuildingCommand(command: string) {
+  const alias = command.trim().split(/\s+/, 1)[0]?.toLowerCase();
+  return alias !== undefined && momentumBuildingCommands.has(alias);
+}
+
+function getMomentumUpdates(text: string): (number | "spend")[] {
+  const plainText = new DOMParser().parseFromString(text, "text/html").body.textContent ?? text;
+  const patterns: { pattern: RegExp; value: number | "spend" }[] = [
+    { pattern: /you feel the weight of your axes settle into an alternating rhythm/i, value: 1 },
+    { pattern: /the heavy axe heads swing smoothly into a continuous rotation/i, value: 2 },
+    { pattern: /the rotational cadence quickens, your shoulders driving each recovery/i, value: 3 },
+    { pattern: /centrifugal force pulls your strikes forward in rapid, heavy succession/i, value: 4 },
+    { pattern: /your axes flow in a seamless, relentless cycle of momentum/i, value: 5 },
+    { pattern: /you exhaust the rotational momentum of your axes, settling back into balance/i, value: 0 },
+    { pattern: /you channel the momentum of your axes into the strike, releasing the rotational build/i, value: "spend" },
+  ];
+  return patterns
+    .flatMap(({ pattern, value }) => {
+      const match = pattern.exec(plainText);
+      return match ? [{ index: match.index, value }] : [];
+    })
+    .sort((left, right) => left.index - right.index)
+    .map(({ value }) => value);
+}
 
 const emptyCompassExits = (): CompassExits => ({
   north: false, northeast: false, east: false, southeast: false,
@@ -734,24 +768,32 @@ function screenLogText(line: OutputLine): string {
   return document.body.textContent ?? line.text;
 }
 
-function StatusStrip({ character }: { character?: CharacterState }) {
+function StatusStrip({ character, momentum }: { character?: CharacterState; momentum: number | null }) {
   const hpRatio = character?.health_current !== null && character?.health_current !== undefined
     && character.health_max !== null && character.health_max !== undefined && character.health_max > 0
     ? Math.round((character.health_current / character.health_max) * 100)
     : null;
   const health = character?.health_percent ?? hpRatio;
-  const statuses = [
+  const statuses: { id: string; label: string; value: number | null; max: number; icon: string }[] = [
     { id: "health", label: "Health", value: health, max: 100, icon: "♥" },
     { id: "fatigue", label: "Fatigue", value: character?.fatigue_percent ?? null, max: 100, icon: "ϟ" },
     { id: "satiation", label: "Satiation", value: parseStatusValue(character?.satiation_status), max: 100, icon: "●" },
     { id: "encumbrance", label: "Encumbrance", value: parseStatusValue(character?.encumbrance_status), max: 100, icon: "◆" },
     { id: "lighting", label: "Lighting", value: parseStatusValue(character?.lighting), max: 150, icon: "☼" },
-  ] as const;
+  ];
+  if (momentum !== null) {
+    statuses.push({ id: "momentum", label: "Momentum", value: momentum, max: 5, icon: "↻" });
+  }
 
   return (
-    <section className="character-status-strip" aria-label={`${character?.name ?? "Character"} status`}>
+    <section
+      className={`character-status-strip${momentum !== null ? " character-status-strip-momentum" : ""}`}
+      aria-label={`${character?.name ?? "Character"} status`}
+    >
       {statuses.map(({ id, label, value, max, icon }) => {
-        const displayValue = value === null ? "—" : `${value}${id === "lighting" ? `/${max}` : "%"}`;
+        const displayValue = value === null
+          ? "—"
+          : id === "lighting" || id === "momentum" ? `${value}/${max}` : `${value}%`;
         const fill = value === null ? 0 : Math.max(0, Math.min(100, (value / max) * 100));
         return (
           <div className={`character-status-card status-${id}`} key={id}>
@@ -797,6 +839,8 @@ function parseInsertedCommand(value: string): { command: string; waitKind: "busy
 function ClientApp() {
   const defaultRawFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Raw";
   const defaultScreenFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Screen";
+  const [momentum, setMomentum] = useState(0);
+  const [momentumStatusVisible, setMomentumStatusVisible] = useState(false);
   const [lines, setLines] = useState<OutputLine[]>([
     { id: 1, timestamp_ms: Date.now(), kind: "system", text: "Iridine client started." },
     { id: 2, timestamp_ms: Date.now(), kind: "system", text: "Auto-connecting..." },
@@ -855,6 +899,7 @@ function ClientApp() {
   const resizingLeftSidebar = useRef(false);
   const resizingCommunications = useRef<{ startY: number; startHeight: number } | null>(null);
   const communicationLineBufferRef = useRef("");
+  const momentumHideTimeoutRef = useRef<number | null>(null);
 
   const textWindowRef = useRef<HTMLElement | null>(null);
   const transcriptAtBottomRef = useRef(true);
@@ -879,6 +924,17 @@ function ClientApp() {
     entries.forEach((line) => {
       void invoke("append_screen_log", { text: screenLogText(line) });
     });
+  }
+
+  function showMomentumStatus() {
+    setMomentumStatusVisible(true);
+    if (momentumHideTimeoutRef.current !== null) {
+      window.clearTimeout(momentumHideTimeoutRef.current);
+    }
+    momentumHideTimeoutRef.current = window.setTimeout(() => {
+      setMomentumStatusVisible(false);
+      momentumHideTimeoutRef.current = null;
+    }, MOMENTUM_STATUS_TIMEOUT_MS);
   }
 
   function updateMapData(filtered: ReturnType<typeof filterServerText>) {
@@ -919,6 +975,7 @@ function ClientApp() {
         source,
         reason,
       });
+      if (isMomentumBuildingCommand(commandToSend)) showMomentumStatus();
       setInputMode(result.input_mode);
       if (result.text) {
         const filtered = filterServerText(result.text);
@@ -940,6 +997,13 @@ function ClientApp() {
   }
 
   function appendGameOutput(text: string) {
+    const momentumUpdates = getMomentumUpdates(text);
+    if (momentumUpdates.length > 0) {
+      setMomentum((current) => momentumUpdates.reduce<number>(
+        (value, update) => update === "spend" ? Math.max(0, value - 2) : update,
+        current,
+      ));
+    }
     appendOutputLines([{ kind: "game", text }]);
     const pendingText = communicationLineBufferRef.current + text;
     const completeLines = pendingText.split(/\r\n|\n|\r/);
@@ -1053,6 +1117,12 @@ function ClientApp() {
       container.scrollTop = container.scrollHeight;
     }
   }, [lines]);
+
+  useEffect(() => () => {
+    if (momentumHideTimeoutRef.current !== null) {
+      window.clearTimeout(momentumHideTimeoutRef.current);
+    }
+  }, []);
 
   useLayoutEffect(() => {
     if (!transcriptAtBottom && currentEventsRef.current) {
@@ -1457,7 +1527,7 @@ function ClientApp() {
 
       </header>
 
-      <StatusStrip character={activeCharacter} />
+      <StatusStrip character={activeCharacter} momentum={momentumStatusVisible ? momentum : null} />
 
       <div className="workspace" style={{ gridTemplateColumns: `${leftSidebarCollapsed ? "36px" : `${leftSidebarWidth}px`} minmax(0, 1fr) ${rightSidebarCollapsed ? "36px" : `${rightSidebarWidth}px`}` }}>
         <div className={`left-sidebar-shell ${leftSidebarCollapsed ? "left-sidebar-shell-collapsed" : ""}`}>

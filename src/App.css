@@ -558,6 +558,10 @@ min-height: 0; }
   background: #141819;
 }
 
+.character-status-strip-momentum {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
 .character-status-card {
   display: grid;
   grid-template-columns: 1fr auto;
@@ -625,6 +629,8 @@ min-height: 0; }
 .status-encumbrance .character-status-meter > span { background: #86b3d1; }
 .status-lighting .character-status-icon { color: #eee3a4; }
 .status-lighting .character-status-meter > span { background: #ddd18a; }
+.status-momentum .character-status-icon { color: #a9c9e0; }
+.status-momentum .character-status-meter > span { background: #86b3d1; }
 
 @media (max-width: 720px) {
   .character-status-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); }
