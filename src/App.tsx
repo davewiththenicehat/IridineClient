@@ -891,6 +891,7 @@ function ClientApp() {
   const [mapExits, setMapExits] = useState<MapExit[]>([]);
   const latestRoomSkootRef = useRef("");
   const latestExitSkootRef = useRef("");
+  const suppressMapExitsRef = useRef(false);
   const [rightSidebarWidth, setRightSidebarWidth] = useState(260);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(260);
   const [rightSidebarCollapsed, setRightSidebarCollapsed] = useState(false);
@@ -939,6 +940,14 @@ function ClientApp() {
   }
 
   function updateMapData(filtered: ReturnType<typeof filterServerText>) {
+    if (filtered.compassExits) {
+      suppressMapExitsRef.current = !Object.values(filtered.compassExits).some(Boolean);
+      if (suppressMapExitsRef.current) {
+        latestExitSkootRef.current = "";
+        setMapExits([]);
+      }
+    }
+
     if (filtered.roomPayload !== null) {
       latestRoomSkootRef.current = filtered.roomPayload;
       setMapRooms(parseMapRooms(latestRoomSkootRef.current));
@@ -947,11 +956,11 @@ function ClientApp() {
       latestRoomSkootRef.current += `,${filtered.malformedRoomPayload.join(",")}`;
       setMapRooms(parseMapRooms(latestRoomSkootRef.current));
     }
-    if (filtered.exitPayload !== null) {
+    if (!suppressMapExitsRef.current && filtered.exitPayload !== null) {
       latestExitSkootRef.current = filtered.exitPayload;
       setMapExits(parseMapExits(latestExitSkootRef.current));
     }
-    if (filtered.malformedExitPayload.length) {
+    if (!suppressMapExitsRef.current && filtered.malformedExitPayload.length) {
       latestExitSkootRef.current += `,${filtered.malformedExitPayload.join(",")}`;
       setMapExits(parseMapExits(latestExitSkootRef.current));
     }
