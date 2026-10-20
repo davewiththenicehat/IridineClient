@@ -1361,6 +1361,7 @@ fn update_action_outcome(action: &mut ActionRecord, line: &str, is_result_line: 
             if roll.is_some()
                 && (!action.action_type.starts_with("combat.") || success >= 5)
                 && !action.action_type.starts_with("noncombat.")
+                && action.action_type != "action.unclassified"
             {
                 action.outcome.hit = Some(if action.action_type == "combat.defense" {
                     !(lower.contains(" but fail")
@@ -1413,14 +1414,9 @@ fn ensure_action_for_result(
         } else if let Some((action_name, action_type)) = classified {
             action.action_name = action_name.to_string();
             action.action_type = action_type.to_string();
-        } else if action.action_type == "action.unclassified" {
-            if result_kind == "combat.offense" {
-                action.action_name = "Combat Action".to_string();
-                action.action_type = "combat.unclassified".to_string();
-            } else {
-                action.action_name = "Non-combat Skill Action".to_string();
-                action.action_type = "noncombat.unclassified".to_string();
-            }
+        } else if result_kind == "combat.offense" && action.action_type == "action.unclassified" {
+            action.action_name = "Combat Action".to_string();
+            action.action_type = "combat.unclassified".to_string();
         }
         parser.action_updates.push(action.clone());
         return Some(result_kind);
@@ -1440,14 +1436,10 @@ fn ensure_action_for_result(
         {
             let (name, kind) = if result_kind == "combat.defense" {
                 ("Defensive Action", "combat.defense")
+            } else if result_kind == "combat.offense" {
+                ("Combat Action", "combat.unclassified")
             } else {
-                classified.unwrap_or_else(|| {
-                    if result_kind == "combat.offense" {
-                        ("Combat Action", "combat.unclassified")
-                    } else {
-                        ("Non-combat Skill Action", "noncombat.unclassified")
-                    }
-                })
+                classified.unwrap_or_else(|| ("Unclassified Action", "action.unclassified"))
             };
             let mut action = make_action_record(pending, name, kind);
             set_action_momentum(&mut action, parser.dual_axes_momentum);
@@ -1510,20 +1502,32 @@ fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_res
 
 fn update_dual_axes_momentum(parser: &mut ParserState, line: &str) {
     let lower = line.to_lowercase();
-    let new_momentum = if lower.contains("you feel the weight of your axes settle into an alternating rhythm") {
+    let new_momentum = if lower
+        .contains("you feel the weight of your axes settle into an alternating rhythm")
+    {
         Some(1)
     } else if lower.contains("the heavy axe heads swing smoothly into a continuous rotation") {
         Some(2)
-    } else if lower.contains("the rotational cadence quickens, your shoulders driving each recovery") {
+    } else if lower
+        .contains("the rotational cadence quickens, your shoulders driving each recovery")
+    {
         Some(3)
-    } else if lower.contains("centrifugal force pulls your strikes forward in rapid, heavy succession") {
+    } else if lower
+        .contains("centrifugal force pulls your strikes forward in rapid, heavy succession")
+    {
         Some(4)
     } else if lower.contains("your axes flow in a seamless, relentless cycle of momentum") {
         Some(5)
-    } else if lower.contains("you exhaust the rotational momentum of your axes, settling back into balance") {
+    } else if lower
+        .contains("you exhaust the rotational momentum of your axes, settling back into balance")
+    {
         Some(0)
-    } else if lower.contains("you channel the momentum of your axes into the strike, releasing the rotational build") {
-        parser.dual_axes_momentum.map(|momentum| momentum.saturating_sub(2))
+    } else if lower.contains(
+        "you channel the momentum of your axes into the strike, releasing the rotational build",
+    ) {
+        parser
+            .dual_axes_momentum
+            .map(|momentum| momentum.saturating_sub(2))
     } else if lower.contains("repeating your strike breaks the cadence, stalling your momentum") {
         parser.dual_axes_momentum
     } else {
@@ -4666,7 +4670,7 @@ mod tests {
             let mut parser = noncombat_parser.lock().unwrap();
             process_input_chunk(&mut parser, "[Success: 67, Roll: 31] You prepare a stew.\r");
             let action = parser.action_updates.last().unwrap();
-            assert_eq!(action.action_type, "noncombat.unclassified");
+            assert_eq!(action.action_type, "action.unclassified");
             assert_eq!(action.outcome.success, Some(67));
             assert_eq!(action.outcome.roll, Some(31));
             assert_eq!(action.outcome.hit, None);

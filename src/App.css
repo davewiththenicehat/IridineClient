@@ -1077,6 +1077,32 @@ min-height: 0; }
   color: #a9c2bb;
 }
 
+.action-history-tabs {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 4px;
+  border-bottom: 1px solid #333;
+  background: #181818;
+  padding: 6px 12px 0;
+}
+
+.action-history-tab {
+  border: 1px solid #3b4445;
+  border-bottom: 0;
+  border-radius: 4px 4px 0 0;
+  background: #202526;
+  color: #a9b8b6;
+  padding: 6px 10px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+
+.action-history-tab-active {
+  background: #303b3d;
+  color: #e8efed;
+}
+
 .action-record summary {
   cursor: pointer;
 }

@@ -1896,9 +1896,31 @@ function mergeActionRecords(existing: ActionRecord[], incoming: ActionRecord[]) 
   return [...records.values()].sort((a, b) => a.sentAtMs - b.sentAtMs).slice(-2000);
 }
 
+type ActionHistoryTab = "combat" | "noncombat" | "unclassified";
+
+function getActionHistoryTab(record: ActionRecord): ActionHistoryTab {
+  if (record.actionType === "action.unclassified" || record.actionType.endsWith(".unclassified")) {
+    return "unclassified";
+  }
+  if (record.actionType.startsWith("combat.") || record.actionType.startsWith("dual_axes.")) {
+    return "combat";
+  }
+  if (record.actionType.startsWith("noncombat.")) {
+    return "noncombat";
+  }
+  return "unclassified";
+}
+
 function ActionHistoryWindow() {
   const [records, setRecords] = useState<ActionRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<ActionHistoryTab>("combat");
+  const tabs: { id: ActionHistoryTab; label: string }[] = [
+    { id: "combat", label: "Combat" },
+    { id: "noncombat", label: "Non-combat" },
+    { id: "unclassified", label: "Unclassified" },
+  ];
+  const visibleRecords = records.filter((record) => getActionHistoryTab(record) === activeTab);
 
   async function refreshHistory() {
     try {
@@ -1946,10 +1968,24 @@ function ActionHistoryWindow() {
           <button type="button" onClick={() => void refreshHistory()}>Refresh</button>
         </div>
       </header>
+      <div className="action-history-tabs" role="tablist" aria-label="Action history categories">
+        {tabs.map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
+            className={activeTab === tab.id ? "action-history-tab action-history-tab-active" : "action-history-tab"}
+            onClick={() => setActiveTab(tab.id)}
+          >
+            {tab.label} ({records.filter((record) => getActionHistoryTab(record) === tab.id).length})
+          </button>
+        ))}
+      </div>
       {error && <div className="audit-error">{error}</div>}
       <div className="audit-content">
-        {records.length === 0 && <div className="audit-empty">No action records yet. Matching combat and non-combat skill results are tracked.</div>}
-        {[...records].reverse().map((record) => (
+        {visibleRecords.length === 0 && <div className="audit-empty">No {activeTab === "noncombat" ? "non-combat" : activeTab} action records yet.</div>}
+        {[...visibleRecords].reverse().map((record) => (
           <article className="audit-event action-record" key={record.id}>
             <div className="audit-event-heading">
               <span className="audit-event-type">{record.actionName}</span>
