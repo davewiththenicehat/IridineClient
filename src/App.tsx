@@ -903,6 +903,7 @@ function ClientApp() {
 
   const textWindowRef = useRef<HTMLElement | null>(null);
   const transcriptAtBottomRef = useRef(true);
+  const transcriptScrollTopRef = useRef(0);
   const currentEventsRef = useRef<HTMLDivElement | null>(null);
   const communicationBottomRef = useRef<HTMLDivElement | null>(null);
   const autoConnectStartedRef = useRef(false);
@@ -1113,9 +1114,12 @@ function ClientApp() {
 
   useLayoutEffect(() => {
     const container = textWindowRef.current;
-    if (container && transcriptAtBottomRef.current) {
-      container.scrollTop = container.scrollHeight;
-    }
+    if (!container) return;
+
+    container.scrollTop = transcriptAtBottomRef.current
+      ? container.scrollHeight
+      : transcriptScrollTopRef.current;
+    transcriptScrollTopRef.current = container.scrollTop;
   }, [lines]);
 
   useEffect(() => () => {
@@ -1599,6 +1603,7 @@ function ClientApp() {
             onScroll={(event) => {
               const container = event.currentTarget;
               const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight <= 4;
+              transcriptScrollTopRef.current = container.scrollTop;
               if (transcriptAtBottomRef.current !== atBottom) {
                 transcriptAtBottomRef.current = atBottom;
                 setTranscriptAtBottom(atBottom);

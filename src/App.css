@@ -142,7 +142,7 @@ body {
 
 .current-events-content {
   min-height: 0;
-  overflow: auto;
+  overflow: hidden;
   padding: 5px 12px;
   font-size: 12px;
   line-height: 1.4;
