@@ -112,11 +112,14 @@ history. Wound condition is tracked separately from the character's `cond`
 response. Existing `action-history.jsonl` records are still loaded for backward
 compatibility and are used for actions that remain unclassified.
 For combat, the parser learns the offensive text color from a colored success
-result that begins with `You`, saves it in `offensive-color.txt`, and uses it to
-distinguish the character's attacks from differently colored defensive
-responses. Non-combat skill actions are detected from untagged `[Success:`
-results. Dual Axes command
-aliases and distinctive output phrases are classified using the
+result that begins with `You`, saves it by character in
+`offensive-colors.json`, and restores it to that character's parser state when
+identified. A later colored success result that begins with `You` updates the
+saved color for that character, so changes to the game's offensive color are
+picked up during play. It uses the current color to distinguish that
+character's attacks from differently colored defensive responses. Non-combat
+skill actions are detected from untagged `[Success:` results. Dual Axes command aliases and distinctive
+output phrases are classified using the
 [Dual Axes wiki](https://tec-wiki.com/dual-axes/); other actions remain
 unclassified rather than guessed.
 Room data is not collected yet; when added, its history will use `rooms.jsonl`.

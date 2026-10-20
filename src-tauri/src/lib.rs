@@ -132,6 +132,7 @@ struct ParserEvent {
 #[derive(Clone, Serialize, Default)]
 struct CharacterState {
     name: String,
+    offensive_color: Option<String>,
     health_current: Option<u32>,
     health_max: Option<u32>,
     health_percent: Option<u8>,
@@ -187,7 +188,7 @@ struct ParserState {
     pending_command: Option<PendingCommand>,
     active_action: Option<ActionRecord>,
     action_updates: Vec<ActionRecord>,
-    offensive_color: Option<String>,
+    offensive_colors: BTreeMap<String, String>,
     dual_axes_momentum: Option<u8>,
 }
 
@@ -397,7 +398,7 @@ fn offensive_color_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
         .path()
         .app_data_dir()
         .map_err(|error| format!("Could not locate application data folder: {}", error))?;
-    Ok(directory.join("offensive-color.txt"))
+    Ok(directory.join("offensive-colors.json"))
 }
 
 fn is_valid_font_color(color: &str) -> bool {
@@ -406,9 +407,16 @@ fn is_valid_font_color(color: &str) -> bool {
         && color[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn persist_offensive_color(app: &AppHandle, color: &str) -> Result<(), String> {
-    if !is_valid_font_color(color) {
-        return Err("Cannot save an invalid offensive action color.".to_string());
+fn persist_offensive_colors(
+    app: &AppHandle,
+    colors: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let colors: BTreeMap<&String, &String> = colors
+        .iter()
+        .filter(|(name, color)| !name.trim().is_empty() && is_valid_font_color(color))
+        .collect();
+    if colors.is_empty() {
+        return Ok(());
     }
     let path = offensive_color_path(app)?;
     let directory = path
@@ -416,7 +424,9 @@ fn persist_offensive_color(app: &AppHandle, color: &str) -> Result<(), String> {
         .ok_or_else(|| "Offensive color path has no parent folder.".to_string())?;
     fs::create_dir_all(directory)
         .map_err(|error| format!("Could not create application data folder: {}", error))?;
-    fs::write(path, color)
+    let json = serde_json::to_vec_pretty(&colors)
+        .map_err(|error| format!("Could not serialize offensive action colors: {}", error))?;
+    fs::write(path, json)
         .map_err(|error| format!("Could not save offensive action color: {}", error))
 }
 
@@ -989,12 +999,16 @@ fn dual_axes_action(command: &str) -> Option<(&'static str, &'static str)> {
             "Dual Axes Harrower's Guard Stance",
             "dual_axes.harrowers_guard",
         ),
-        "offchop" => ("Dual Axes Offhand Chop", "dual_axes.offhand_chop"),
+        "offchop" | "ofcht" => ("Dual Axes Offhand Chop", "dual_axes.offhand_chop"),
         "offpivot" => (
             "Dual Axes Offhand Pivoting Jab",
             "dual_axes.offhand_pivoting_jab",
         ),
-        "rotchop" => ("Dual Axes Rotating Chop", "dual_axes.rotating_chop"),
+        "ofpit" => (
+            "Dual Axes Offhand Pivoting Jab",
+            "dual_axes.offhand_pivoting_jab",
+        ),
+        "rotchop" | "roch" | "rocht" => ("Dual Axes Rotating Chop", "dual_axes.rotating_chop"),
         "flankhew" => ("Dual Axes Flank Hew", "dual_axes.flank_hew"),
         "handcleave" => ("Dual Axes Hand Cleave", "dual_axes.hand_cleave"),
         "offcrush" => ("Dual Axes Offhand Crush", "dual_axes.offhand_crush"),
@@ -1237,17 +1251,32 @@ fn action_result_kind(
         .map(|(_, action)| action.trim_start())
         .unwrap_or_default();
     let starts_with_you = action_text.to_ascii_lowercase().starts_with("you ");
+    let active_character = parser.active_character.clone();
     if let Some(color) = html_color_at_success(source_line) {
-        if parser.offensive_color.is_none() && starts_with_you && roll.is_some() {
-            parser.offensive_color = Some(color.clone());
+        if starts_with_you && roll.is_some() {
+            if let Some(name) = active_character.clone() {
+                parser.offensive_colors.insert(name.clone(), color.clone());
+                parser
+                    .characters
+                    .entry(name.clone())
+                    .or_insert_with(|| CharacterState {
+                        name: name.clone(),
+                        ..CharacterState::default()
+                    })
+                    .offensive_color = Some(color.clone());
+            }
         }
-        if parser.offensive_color.as_deref() == Some(color.as_str()) && starts_with_you {
+        let known_color = active_character.as_ref().and_then(|name| {
+            parser
+                .characters
+                .get(name)
+                .and_then(|character| character.offensive_color.as_ref())
+                .or_else(|| parser.offensive_colors.get(name))
+        });
+        if known_color.is_some_and(|known_color| known_color == &color) && starts_with_you {
             return Some("combat.offense");
         }
-        if parser
-            .offensive_color
-            .as_deref()
-            .is_some_and(|offensive_color| offensive_color != color)
+        if known_color.is_some_and(|offensive_color| offensive_color != &color)
             && !starts_with_you
             && is_defensive_action_text(action_text)
         {
@@ -1354,12 +1383,12 @@ fn update_action_outcome(action: &mut ActionRecord, line: &str, is_result_line: 
     let lower = line.to_lowercase();
     if is_result_line {
         if let Some((success, roll)) = parse_success_result(line) {
-            if !action.action_type.starts_with("combat.") || success >= 5 {
+            if !is_combat_action_type(&action.action_type) || success >= 5 {
                 action.outcome.success = Some(success);
                 action.outcome.roll = roll;
             }
             if roll.is_some()
-                && (!action.action_type.starts_with("combat.") || success >= 5)
+                && (!is_combat_action_type(&action.action_type) || success >= 5)
                 && !action.action_type.starts_with("noncombat.")
                 && action.action_type != "action.unclassified"
             {
@@ -1372,7 +1401,7 @@ fn update_action_outcome(action: &mut ActionRecord, line: &str, is_result_line: 
                 });
             }
         }
-        if action.action_type.starts_with("combat.") {
+        if is_combat_action_type(&action.action_type) {
             action.outcome.attack = Some(line.trim().to_string());
             action.outcome.damage = parse_damage_outcomes(line);
         }
@@ -1404,7 +1433,21 @@ fn ensure_action_for_result(
         return None;
     };
     let classified = (result_kind == "combat.offense")
-        .then(|| classify_action_output(line))
+        .then(|| {
+            classify_action_output(line)
+                .or_else(|| {
+                    parser
+                        .active_action
+                        .as_ref()
+                        .and_then(|action| dual_axes_action(&action.command))
+                })
+                .or_else(|| {
+                    parser
+                        .pending_command
+                        .as_ref()
+                        .and_then(|pending| dual_axes_action(&pending.command))
+                })
+        })
         .flatten();
     if let Some(action) = parser.active_action.as_mut() {
         if result_kind == "combat.defense" {
@@ -1437,7 +1480,7 @@ fn ensure_action_for_result(
             let (name, kind) = if result_kind == "combat.defense" {
                 ("Defensive Action", "combat.defense")
             } else if result_kind == "combat.offense" {
-                ("Combat Action", "combat.unclassified")
+                classified.unwrap_or(("Combat Action", "combat.unclassified"))
             } else {
                 classified.unwrap_or_else(|| ("Unclassified Action", "action.unclassified"))
             };
@@ -1792,6 +1835,12 @@ fn set_active_character(parser: &mut ParserState, name: &str, message: &str) {
                     .characters
                     .entry(name.trim().to_string())
                     .or_insert(provisional);
+                if let Some(color) = parser.offensive_colors.remove(&previous) {
+                    parser
+                        .offensive_colors
+                        .entry(name.trim().to_string())
+                        .or_insert(color);
+                }
             }
         }
     }
@@ -1803,6 +1852,11 @@ fn set_active_character(parser: &mut ParserState, name: &str, message: &str) {
             name: name.trim().to_string(),
             ..CharacterState::default()
         });
+    if let Some(color) = parser.offensive_colors.get(name.trim()).cloned() {
+        if let Some(character) = parser.characters.get_mut(name.trim()) {
+            character.offensive_color = Some(color);
+        }
+    }
     if let Some(character) = parser.characters.get_mut(name.trim()) {
         character
             .state_confidence
@@ -2953,23 +3007,20 @@ fn update_condition(
 }
 
 fn parse_incoming_text(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>, text: &str) {
-    let (events, action_updates, mut snapshot, learned_offensive_color) = match parser_state.lock()
+    let (events, action_updates, mut snapshot, updated_offensive_colors) = match parser_state.lock()
     {
         Ok(mut parser) => {
-            let previous_offensive_color = parser.offensive_color.clone();
+            let previous_offensive_colors = parser.offensive_colors.clone();
             process_input_chunk(&mut parser, text);
             let events = std::mem::take(&mut parser.unemitted_events);
             let action_updates = latest_action_updates(std::mem::take(&mut parser.action_updates));
-            let learned_offensive_color = previous_offensive_color
-                .is_none()
-                .then(|| parser.offensive_color.clone())
-                .flatten()
-                .filter(|color| is_valid_font_color(color));
+            let updated_offensive_colors = (parser.offensive_colors != previous_offensive_colors)
+                .then(|| parser.offensive_colors.clone());
             (
                 events,
                 action_updates,
                 parser_snapshot(&parser),
-                learned_offensive_color,
+                updated_offensive_colors,
             )
         }
         Err(_) => {
@@ -2978,8 +3029,8 @@ fn parse_incoming_text(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>, 
         }
     };
     snapshot.events.clear();
-    if let Some(color) = learned_offensive_color {
-        if let Err(error) = persist_offensive_color(app, &color) {
+    if let Some(colors) = updated_offensive_colors {
+        if let Err(error) = persist_offensive_colors(app, &colors) {
             eprintln!("Could not save offensive action color: {}", error);
             let _ = app.emit("parser-error", error);
         }
@@ -3770,23 +3821,38 @@ pub fn run() {
         .setup(|app| {
             let path = offensive_color_path(app.handle()).map_err(std::io::Error::other)?;
             match fs::read_to_string(path) {
-                Ok(color) => {
-                    let color = color.trim().to_ascii_lowercase();
-                    if is_valid_font_color(&color) {
+                Ok(json) => match serde_json::from_str::<BTreeMap<String, String>>(&json) {
+                    Ok(colors) => {
+                        let valid_colors: BTreeMap<String, String> = colors
+                            .into_iter()
+                            .filter_map(|(name, color)| {
+                                let color = color.trim().to_ascii_lowercase();
+                                if name.trim().is_empty() || !is_valid_font_color(&color) {
+                                    eprintln!(
+                                        "Ignoring invalid stored offensive color for character '{}'.",
+                                        name
+                                    );
+                                    None
+                                } else {
+                                    Some((name, color))
+                                }
+                            })
+                            .collect();
                         if let Ok(mut parser) = app.state::<ClientState>().parser.lock() {
-                            parser.offensive_color = Some(color);
+                            parser.offensive_colors = valid_colors;
                         } else {
                             eprintln!(
-                                "Could not lock parser state to load offensive action color."
+                                "Could not lock parser state to load offensive action colors."
                             );
                         }
-                    } else {
-                        eprintln!("Stored offensive action color is invalid.");
                     }
-                }
+                    Err(error) => {
+                        eprintln!("Could not parse stored offensive action colors: {}", error);
+                    }
+                },
                 Err(error) if error.kind() == ErrorKind::NotFound => {}
                 Err(error) => {
-                    eprintln!("Could not load offensive action color: {}", error);
+                    eprintln!("Could not load offensive action colors: {}", error);
                 }
             }
             Ok(())
@@ -4412,7 +4478,10 @@ mod tests {
     fn records_post_attack_dual_axes_momentum() {
         let parser = Arc::new(Mutex::new(ParserState {
             active_character: Some("Launrentinus Aelius".to_string()),
-            offensive_color: Some("#00cd20".to_string()),
+            offensive_colors: BTreeMap::from([(
+                "Launrentinus Aelius".to_string(),
+                "#00cd20".to_string(),
+            )]),
             ..ParserState::default()
         }));
 
@@ -4493,7 +4562,13 @@ mod tests {
         assert_eq!(absorbed[0].location, None);
         assert_eq!(action.state_before["wieldedItems"]["left"], "a boison axe");
         assert!(action.state_before.get("busy").is_none());
-        assert_eq!(parser.offensive_color.as_deref(), Some("#00cd20"));
+        assert_eq!(
+            parser
+                .offensive_colors
+                .get(character_name)
+                .map(String::as_str),
+            Some("#00cd20")
+        );
     }
 
     #[test]
@@ -4501,13 +4576,14 @@ mod tests {
         let character_name = "Launrentinus Aelius";
         let mut parser = ParserState {
             active_character: Some(character_name.to_string()),
-            offensive_color: Some("#00cd20".to_string()),
+            offensive_colors: BTreeMap::from([(character_name.to_string(), "#00cd20".to_string())]),
             ..ParserState::default()
         };
         parser.characters.insert(
             character_name.to_string(),
             CharacterState {
                 name: character_name.to_string(),
+                offensive_color: Some("#00cd20".to_string()),
                 ..CharacterState::default()
             },
         );
@@ -4538,6 +4614,21 @@ mod tests {
             Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
         );
         assert_eq!(
+            dual_axes_action("ofcht target"),
+            Some(("Dual Axes Offhand Chop", "dual_axes.offhand_chop"))
+        );
+        assert_eq!(
+            dual_axes_action("ofpit target"),
+            Some((
+                "Dual Axes Offhand Pivoting Jab",
+                "dual_axes.offhand_pivoting_jab"
+            ))
+        );
+        assert_eq!(
+            dual_axes_action("rocht target"),
+            Some(("Dual Axes Rotating Chop", "dual_axes.rotating_chop"))
+        );
+        assert_eq!(
             classify_action_output(
                 "[Success: 5, Roll: 17] You pivot smoothly on your heels, driving a rotating chop into a rat!"
             ),
@@ -4549,6 +4640,116 @@ mod tests {
             ),
             Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
         );
+    }
+
+    #[test]
+    fn learns_offensive_colors_per_character_and_classifies_dual_axes_commands() {
+        let parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some("Launrentinus Aelius".to_string()),
+            ..ParserState::default()
+        }));
+        begin_action_command(&parser, "command_1", "ofcht target").unwrap();
+        {
+            let mut parser = parser.lock().unwrap();
+            process_input_chunk(
+                &mut parser,
+                "<font color=\"#228B22\">[Success: 62, Roll: 47] You pivot smoothly, snapping a vicious chop into a target.</font>\r",
+            );
+
+            let laun = parser.characters.get("Launrentinus Aelius").unwrap();
+            assert_eq!(laun.offensive_color.as_deref(), Some("#228b22"));
+            assert_eq!(parser.offensive_colors["Launrentinus Aelius"], "#228b22");
+            let action = parser.action_updates.last().unwrap();
+            assert_eq!(action.action_type, "dual_axes.offhand_chop");
+            assert!(
+                action
+                    .outcome
+                    .attack
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("[Success:")
+            );
+
+            parser.active_action = None;
+            parser.pending_command = None;
+            parser.action_updates.clear();
+            set_active_character(&mut parser, "Second Character", "Character identified");
+        }
+        begin_action_command(&parser, "command_2", "ofpit target").unwrap();
+        {
+            let mut parser = parser.lock().unwrap();
+            process_input_chunk(
+                &mut parser,
+                "<font color=\"#00CD20\">[Success: 42, Roll: 17] You pivot and jab the horn of your off-hand axe into a target.</font>\r",
+            );
+
+            let second = parser.characters.get("Second Character").unwrap();
+            assert_eq!(second.offensive_color.as_deref(), Some("#00cd20"));
+            assert_eq!(parser.offensive_colors["Second Character"], "#00cd20");
+            assert_eq!(
+                parser.action_updates.last().unwrap().action_type,
+                "dual_axes.offhand_pivoting_jab"
+            );
+
+            parser.active_action = None;
+            parser.pending_command = None;
+            set_active_character(&mut parser, "Launrentinus Aelius", "Character selected");
+            assert_eq!(
+                action_result_kind(
+                    &mut parser,
+                    "<font color=\"#228B22\">[Success: 5, Roll: 60] You attack.</font>",
+                    "[Success: 5, Roll: 60] You attack."
+                ),
+                Some("combat.offense")
+            );
+            assert_eq!(
+                parser
+                    .characters
+                    .get("Launrentinus Aelius")
+                    .unwrap()
+                    .offensive_color
+                    .as_deref(),
+                Some("#228b22")
+            );
+            assert_eq!(
+                parser
+                    .characters
+                    .get("Second Character")
+                    .unwrap()
+                    .offensive_color
+                    .as_deref(),
+                Some("#00cd20")
+            );
+            assert_eq!(
+                action_result_kind(
+                    &mut parser,
+                    "<font color=\"#ff4500\">[Success: 5, Roll: 60] You attack.</font>",
+                    "[Success: 5, Roll: 60] You attack."
+                ),
+                Some("combat.offense")
+            );
+            assert_eq!(
+                parser
+                    .characters
+                    .get("Launrentinus Aelius")
+                    .unwrap()
+                    .offensive_color
+                    .as_deref(),
+                Some("#ff4500")
+            );
+            assert_eq!(
+                parser.offensive_colors["Launrentinus Aelius"],
+                "#ff4500"
+            );
+            assert_eq!(
+                action_result_kind(
+                    &mut parser,
+                    "<font color=\"#ff4500\">[Success: 5, Roll: 60] You attack.</font>",
+                    "[Success: 5, Roll: 60] You attack."
+                ),
+                Some("combat.offense")
+            );
+        }
     }
 
     #[test]
@@ -4637,7 +4838,13 @@ mod tests {
                 &mut parser,
                 "<font color=\"#00CD20\">[Success: 22, Roll: 48] You sweep into a rat.</font>\r",
             );
-            assert_eq!(parser.offensive_color.as_deref(), Some("#00cd20"));
+            assert_eq!(
+                parser
+                    .offensive_colors
+                    .get("Launrentinus Aelius")
+                    .map(String::as_str),
+                Some("#00cd20")
+            );
             assert_eq!(
                 parser.active_action.as_ref().unwrap().action_type,
                 "combat.unclassified"
@@ -4645,7 +4852,14 @@ mod tests {
             parser.active_action = None;
             parser.pending_command = None;
             parser.action_updates.clear();
-            parser.offensive_color = Some("#00cd20".to_string());
+            parser
+                .offensive_colors
+                .insert("Launrentinus Aelius".to_string(), "#00cd20".to_string());
+            parser
+                .characters
+                .get_mut("Launrentinus Aelius")
+                .unwrap()
+                .offensive_color = Some("#00cd20".to_string());
             parser.pending_command = Some(PendingCommand {
                 command_id: "command_defense".to_string(),
                 command: "parry".to_string(),

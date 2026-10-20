@@ -87,6 +87,7 @@ type ActionRecord = {
 
 type CharacterState = {
   name: string;
+  offensive_color: string | null;
   health_current: number | null;
   health_max: number | null;
   health_percent: number | null;
