@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -21,6 +21,7 @@ const GAME_HOST: &str = "game.eternalcitygame.com";
 const GAME_PORT: u16 = 6730;
 const SKOTOS_HANDSHAKE: &str = "SKOTOS Zealous 0.7.12.2";
 const CHATGPT_BRIDGE_PORT: u16 = 34685;
+const LOGIN_COMMAND_MIN_INTERVAL: Duration = Duration::from_millis(1200);
 
 struct ClientState {
     stream: Arc<Mutex<Option<TcpStream>>>,
@@ -69,11 +70,20 @@ struct ActionRecord {
     busy_duration_ms: Option<i64>,
     #[serde(default)]
     post_attack_momentum: Option<u8>,
+    #[serde(default)]
+    skill_ranks: Option<ActionSkillRank>,
     outcome: ActionOutcome,
     state_before: serde_json::Value,
     state_after: Option<serde_json::Value>,
     events: Vec<String>,
     status: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ActionSkillRank {
+    Rank(u32),
+    LegacyRanks(BTreeMap<String, String>),
 }
 
 #[derive(Clone)]
@@ -1114,6 +1124,7 @@ fn make_action_record(
         busy_ended_at_ms: None,
         busy_duration_ms: None,
         post_attack_momentum: None,
+        skill_ranks: None,
         outcome: ActionOutcome::default(),
         state_before: pending.state_before,
         state_after: None,
@@ -1529,6 +1540,15 @@ fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_res
     let state_after = synthetic_defense.then(|| action_state_snapshot(parser));
     if let Some(action) = parser.active_action.as_mut() {
         update_action_outcome(action, parsed_line, is_result_line);
+        if action.outcome.attack.is_some() {
+            action.skill_ranks = action
+                .character
+                .as_ref()
+                .and_then(|name| parser.characters.get(name))
+                .and_then(|character| character.skills.get(&action.action_name))
+                .and_then(|rank| rank.parse::<u32>().ok())
+                .map(ActionSkillRank::Rank);
+        }
         if action.outcome.hit.is_some() {
             action.status = "result_received".to_string();
         }
@@ -1817,6 +1837,53 @@ fn parse_attribute_values(line: &str) -> Vec<(String, String)> {
             (!value.is_empty()).then(|| (attribute.to_string(), value.to_string()))
         })
         .collect()
+}
+
+fn parse_skill_rank(line: &str) -> Option<(String, String)> {
+    const RANK_DESCRIPTIONS: [&str; 10] = [
+        "grand master",
+        "novice",
+        "capable",
+        "learned",
+        "familiar",
+        "practiced",
+        "outstanding",
+        "expert",
+        "master",
+        "adept",
+    ];
+    let line = line.trim();
+    for (start, character) in line.char_indices() {
+        if !character.is_ascii_digit()
+            || (start > 0
+                && line[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|previous| previous.is_ascii_digit()))
+        {
+            continue;
+        }
+        let end = line[start..]
+            .find(|character: char| !character.is_ascii_digit())
+            .map(|offset| start + offset)
+            .unwrap_or(line.len());
+        let suffix = line[end..].trim_start().to_ascii_lowercase();
+        if !RANK_DESCRIPTIONS
+            .iter()
+            .any(|description| suffix.starts_with(description))
+        {
+            continue;
+        }
+        let name = line[..start]
+            .trim()
+            .trim_end_matches(|character: char| character.is_ascii_digit())
+            .trim();
+        if name.is_empty() || !name.chars().any(char::is_alphabetic) {
+            return None;
+        }
+        return Some((name.to_string(), line[start..end].to_string()));
+    }
+    None
 }
 
 fn set_active_character(parser: &mut ParserState, name: &str, message: &str) {
@@ -2216,7 +2283,14 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
 
     let character_name = parser.active_character.clone();
     if let Some(capture) = parser.pending_capture.clone() {
-        if lower.contains("you are no longer busy") {
+        let capture_finished = lower.contains("you are no longer busy")
+            || (capture == "stats"
+                && lower.starts_with(
+                    "to see a list of skills and actions your character knows, type: skills",
+                ))
+            || (capture == "skills"
+                && lower.starts_with("for action syntax and use, type: skills"));
+        if capture_finished {
             parser.pending_capture = None;
         } else if lower != capture && !(capture == "condition" && lower == "cond") {
             parser.captured_response_lines.push(line.clone());
@@ -2242,6 +2316,33 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
                     }
                 }
             }
+        }
+    }
+
+    if let Some((skill, rank)) = parse_skill_rank(&line) {
+        let mut changed = serde_json::Map::new();
+        if let Some(name) = character_name.as_ref() {
+            if let Some(character) = parser.characters.get_mut(name) {
+                if character.skills.get(&skill) != Some(&rank) {
+                    character.skills.insert(skill.clone(), rank.clone());
+                    changed.insert(skill, serde_json::json!(rank));
+                    character
+                        .state_confidence
+                        .insert("skills".to_string(), "confirmed".to_string());
+                    character.last_updated_ms = Some(now);
+                }
+            }
+        }
+        if !changed.is_empty() {
+            push_parser_event(
+                parser,
+                "character.skills.changed",
+                character_name.clone(),
+                &line,
+                "confirmed",
+                false,
+                serde_json::Value::Object(changed),
+            );
         }
     }
 
@@ -3006,28 +3107,36 @@ fn update_condition(
     );
 }
 
-fn parse_incoming_text(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>, text: &str) {
-    let (events, action_updates, mut snapshot, updated_offensive_colors) = match parser_state.lock()
-    {
-        Ok(mut parser) => {
-            let previous_offensive_colors = parser.offensive_colors.clone();
-            process_input_chunk(&mut parser, text);
-            let events = std::mem::take(&mut parser.unemitted_events);
-            let action_updates = latest_action_updates(std::mem::take(&mut parser.action_updates));
-            let updated_offensive_colors = (parser.offensive_colors != previous_offensive_colors)
-                .then(|| parser.offensive_colors.clone());
-            (
-                events,
-                action_updates,
-                parser_snapshot(&parser),
-                updated_offensive_colors,
-            )
-        }
-        Err(_) => {
-            let _ = app.emit("parser-error", "Could not lock parser state.");
-            return;
-        }
-    };
+fn parse_incoming_text(
+    app: &AppHandle,
+    parser_state: &Arc<Mutex<ParserState>>,
+    text: &str,
+) -> bool {
+    let (events, action_updates, mut snapshot, updated_offensive_colors, stats_capture_completed) =
+        match parser_state.lock() {
+            Ok(mut parser) => {
+                let previous_offensive_colors = parser.offensive_colors.clone();
+                let stats_capture_active = parser.pending_capture.as_deref() == Some("stats");
+                process_input_chunk(&mut parser, text);
+                let events = std::mem::take(&mut parser.unemitted_events);
+                let action_updates =
+                    latest_action_updates(std::mem::take(&mut parser.action_updates));
+                let updated_offensive_colors = (parser.offensive_colors
+                    != previous_offensive_colors)
+                    .then(|| parser.offensive_colors.clone());
+                (
+                    events,
+                    action_updates,
+                    parser_snapshot(&parser),
+                    updated_offensive_colors,
+                    stats_capture_active && parser.pending_capture.is_none(),
+                )
+            }
+            Err(_) => {
+                let _ = app.emit("parser-error", "Could not lock parser state.");
+                return false;
+            }
+        };
     snapshot.events.clear();
     if let Some(colors) = updated_offensive_colors {
         if let Err(error) = persist_offensive_colors(app, &colors) {
@@ -3058,6 +3167,7 @@ fn parse_incoming_text(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>, 
         let _ = app.emit("parser-event", event);
     }
     let _ = app.emit("parser-snapshot", snapshot);
+    stats_capture_completed
 }
 
 fn process_input_chunk(parser: &mut ParserState, text: &str) {
@@ -3299,6 +3409,8 @@ fn start_reader_thread(
     thread::spawn(move || {
         let mut buffer = [0_u8; 4096];
         let mut stats_requested = false;
+        let mut skills_requested = false;
+        let mut stats_sent_at: Option<Instant> = None;
         let mut login_success_count = 0;
         let mut login_detection_buffer = String::new();
 
@@ -3330,9 +3442,42 @@ fn start_reader_thread(
                     let text = String::from_utf8_lossy(&buffer[..bytes_read]).to_string();
 
                     log_raw(&app, "Receive", &text, None);
-                    parse_incoming_text(&app, &parser, &text);
+                    let stats_capture_completed = parse_incoming_text(&app, &parser, &text);
 
                     emit_output(&app, text.clone(), None);
+
+                    if stats_capture_completed && stats_requested && !skills_requested {
+                        skills_requested = true;
+                        if let Some(stats_sent_at) = stats_sent_at {
+                            let delay =
+                                LOGIN_COMMAND_MIN_INTERVAL.saturating_sub(stats_sent_at.elapsed());
+                            if !delay.is_zero() {
+                                thread::sleep(delay);
+                            }
+                        }
+                        if connection_generation.load(Ordering::SeqCst) != generation {
+                            break;
+                        }
+                        set_parser_capture(&app, &parser, "skills");
+                        if let Err(error) = record_command_send(
+                            &app,
+                            &mut reader_stream,
+                            "skills\n",
+                            "skills",
+                            "app",
+                            "Load character skills after login",
+                        ) {
+                            set_parser_capture(&app, &parser, "");
+                            emit_output(
+                                &app,
+                                format!(
+                                    "\nCould not automatically request character skills: {}\n",
+                                    error
+                                ),
+                                Some("command".to_string()),
+                            );
+                        }
+                    }
 
                     if text.contains("Login:") {
                         let authenticated = login_phase
@@ -3386,14 +3531,16 @@ fn start_reader_thread(
                                 break;
                             }
                             set_parser_capture(&app, &parser, "stats");
-                            if let Err(error) = record_command_send(
+                            let stats_send_result = record_command_send(
                                 &app,
                                 &mut reader_stream,
                                 "stats\n",
                                 "stats",
                                 "app",
                                 "Load character state after login",
-                            ) {
+                            );
+                            stats_sent_at = Some(Instant::now());
+                            if let Err(error) = stats_send_result {
                                 set_parser_capture(&app, &parser, "");
                                 emit_output(
                                     &app,
@@ -4106,6 +4253,79 @@ mod tests {
     }
 
     #[test]
+    fn completes_stats_capture_at_skills_hint() {
+        let mut parser = ParserState {
+            pending_capture: Some("stats".to_string()),
+            ..ParserState::default()
+        };
+        process_input_chunk(
+            &mut parser,
+            "Name: Launrentinus Aelius\rHealth Points: 200/200\r\
+             To see a list of skills and actions your character knows, type: skills\r",
+        );
+
+        assert_eq!(parser.pending_capture, None);
+        assert!(
+            parser
+                .characters
+                .get("Launrentinus Aelius")
+                .unwrap()
+                .stats_response
+                .iter()
+                .any(|line| line.starts_with("Health Points:"))
+        );
+    }
+
+    #[test]
+    fn parses_skill_ranks_from_skills_response() {
+        let character_name = "Launrentinus Aelius";
+        let mut parser = ParserState {
+            active_character: Some(character_name.to_string()),
+            pending_capture: Some("skills".to_string()),
+            ..ParserState::default()
+        };
+        parser.characters.insert(
+            character_name.to_string(),
+            CharacterState {
+                name: character_name.to_string(),
+                ..CharacterState::default()
+            },
+        );
+        process_input_chunk(
+            &mut parser,
+            "skills\rSkills/Actions           Rank                     Rank Bonus  Skill Points\r\
+             -----------------------  -----------------------  ----------  ------------\r\
+             Dual Axes Combat         90        grand master   110         13.79\r\
+             Dual Axes Offhand Pivotin5         novice         48\r\
+             Total Combat Ranks:      9094\r\
+             For action syntax and use, type: skills ?\r",
+        );
+
+        let character = parser.characters.get(character_name).unwrap();
+        assert_eq!(character.skills["Dual Axes Combat"], "90");
+        assert_eq!(character.skills["Dual Axes Offhand Pivotin"], "5");
+        assert_eq!(character.skills.len(), 2);
+        assert_eq!(character.state_confidence["skills"], "confirmed");
+        assert!(
+            character.skills_response.iter().any(|line| line
+                == "Dual Axes Combat         90        grand master   110         13.79")
+        );
+        assert!(parser.pending_capture.is_none());
+        assert!(
+            parser
+                .events
+                .iter()
+                .any(|event| event.event_type == "character.skills.changed")
+        );
+        process_input_chunk(
+            &mut parser,
+            "Basic Shot               30        learned        55\r",
+        );
+        assert_eq!(parser.pending_capture, None);
+        assert_eq!(parser.characters[character_name].skills["Basic Shot"], "30");
+    }
+
+    #[test]
     fn parses_cr_delimited_output_and_tracks_an_unidentified_character() {
         let mut parser = ParserState::default();
         process_input_chunk(
@@ -4528,17 +4748,22 @@ mod tests {
             CharacterState {
                 name: character_name.to_string(),
                 wielded_items: BTreeMap::from([("left".to_string(), "a boison axe".to_string())]),
+                skills: BTreeMap::from([("Dual Axes Offhand Chop".to_string(), "12".to_string())]),
                 ..CharacterState::default()
             },
         );
 
-        begin_action_command(&parser, "command_attack_details", "swing dummy").unwrap();
+        begin_action_command(&parser, "command_attack_details", "ofcht dummy").unwrap();
         let attack = "</font><font color=\"#00CD20\">[Success: 5, Roll: 43] You swing your boison axe in a wide arc, aiming for a soldier in dark green armor's flank! He suffers a deep puncture to his right thigh. He suffers an abrasion to his left arm.</font>";
         process_input_chunk(&mut parser.lock().unwrap(), &format!("{attack}\r"));
 
         let parser = parser.lock().unwrap();
         let action = parser.action_updates.last().unwrap();
         assert_eq!(action.outcome.success, Some(5));
+        assert!(matches!(
+            action.skill_ranks.as_ref(),
+            Some(ActionSkillRank::Rank(12))
+        ));
         assert_eq!(
             action.outcome.attack.as_deref(),
             Some(
@@ -4561,6 +4786,15 @@ mod tests {
         assert_eq!(absorbed[0].damage, "The impact is absorbed by your armor");
         assert_eq!(absorbed[0].location, None);
         assert_eq!(action.state_before["wieldedItems"]["left"], "a boison axe");
+        let serialized_action = serde_json::to_value(action).unwrap();
+        assert_eq!(serialized_action["skillRanks"], 12);
+        let mut legacy_action = serialized_action;
+        legacy_action["skillRanks"] = serde_json::json!({ "Combat": "12" });
+        let legacy_action: ActionRecord = serde_json::from_value(legacy_action).unwrap();
+        assert!(matches!(
+            legacy_action.skill_ranks,
+            Some(ActionSkillRank::LegacyRanks(ranks)) if ranks.get("Combat").map(String::as_str) == Some("12")
+        ));
         assert!(action.state_before.get("busy").is_none());
         assert_eq!(
             parser
@@ -4737,10 +4971,7 @@ mod tests {
                     .as_deref(),
                 Some("#ff4500")
             );
-            assert_eq!(
-                parser.offensive_colors["Launrentinus Aelius"],
-                "#ff4500"
-            );
+            assert_eq!(parser.offensive_colors["Launrentinus Aelius"], "#ff4500");
             assert_eq!(
                 action_result_kind(
                     &mut parser,

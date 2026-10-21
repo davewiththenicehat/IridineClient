@@ -48,10 +48,12 @@ processed only after a complete line ending, even when multiple records arrive
 in one TCP read;
 condition-based wound, fatigue, satiation, hydration, and encumbrance information;
 stance, busy, prone/standing, combat and stun changes; combat hit/miss and
-the Cunning Opportunist message. Wound condition is updated from the
-character's `cond` response; room-wide damage text is not used to infer
-character wounds. Structured parser events are available in the parser view
-but are not written to the error history.
+the Cunning Opportunist message. Numeric skill ranks from the `skills`
+response are tracked per character and shown in Character State, while the
+complete response remains available for inspection. Wound condition is
+updated from the character's `cond` response; room-wide damage text is not
+used to infer character wounds. Structured parser events are available in the
+parser view but are not written to the error history.
 
 The main client displays a compact status strip for health, fatigue, satiation,
 encumbrance, and lighting. Its meters use ranges of 0–100 except lighting,
@@ -92,8 +94,13 @@ their arrow controls.
 After entering the world from the lobby, the client automatically requests
 `stats` on the second centered `*** Login successful` banner. It waits one
 second after that banner because the game may reject `stats` while the
-world-entry transition is still completing. The response is captured by the
-parser like a manually issued `stats` command.
+world-entry transition is still completing. After the stats response
+completes, it automatically requests `skills`, ensuring at least 1.2 seconds
+have elapsed since sending `stats` to respect the server's command rate limit.
+Both responses are captured by the parser like manually issued commands.
+Numeric ranks are parsed from the skills table and shown in Character State.
+Action history records the rank for the specific action in `skillRanks`, rather
+than copying the character's full skill table.
 
 ## Action history and outcomes (Phase 4)
 
@@ -107,9 +114,10 @@ busy.` A no-longer-busy response also completes an action when the latest
 parsed character state already says the character is not busy. Combat outcomes
 retain the cleaned complete attack line and any parsed
 damage descriptions with locations, or an absorption message when no wound
-description is present. Room-wide damage messages are not copied into action
-history. Wound condition is tracked separately from the character's `cond`
-response. Existing `action-history.jsonl` records are still loaded for backward
+description is present. Combat records also retain the specific action's rank.
+Room-wide damage messages are not copied into action history. Wound condition
+is tracked separately from the character's `cond` response. Existing
+`action-history.jsonl` records are still loaded for backward
 compatibility and are used for actions that remain unclassified.
 For combat, the parser learns the offensive text color from a colored success
 result that begins with `You`, saves it by character in
@@ -130,10 +138,8 @@ provisional “Current character (unidentified)” entry and adopted when a
 character name is confirmed. A target inferred from a player attack result is
 labeled inferred; room stays unknown until the feed provides a reliable room label.
 The latest `stats`, `condition` (also `cond`), `skills`, `iw`, and `ih`
-responses are
-captured as raw lines so their full contents can be inspected even before
-every field is modeled. The available sample log did not contain the actual
-skills listing format. Unknown values stay unknown; qualitative condition
+responses are captured as raw lines so their full contents can be inspected
+even before every field is modeled. Unknown values stay unknown; qualitative condition
 messages are not converted into numeric values. Parser state and recent
 events are currently in memory for the running client; raw received text is
 available through the optional Raw Text Logging.
