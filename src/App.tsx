@@ -60,13 +60,27 @@ type ActionRecord = {
   actionName: string;
   actionType: string;
   command: string;
-  target: string | null;
+  actionTarget: string | null;
   sentAtMs: number;
   busyStartedAtMs: number | null;
   busyEndedAtMs: number | null;
   busyDurationMs: number | null;
   postAttackMomentum?: number | null;
   skillRanks?: number | Record<string, string> | null;
+  encumbrance: string | null;
+  fatigue: number | null;
+  health: number | null;
+  healthMax: number | null;
+  healthPoints: number | null;
+  hydrationCondition: string | null;
+  lighting: string | null;
+  position: string | null;
+  satiation: string | null;
+  stance: string | null;
+  stunned: boolean | null;
+  target: string | null;
+  wieldedItems: Record<string, string>;
+  fatigueAfter: number | null;
   outcome: {
     success: number | null;
     roll: number | null;
@@ -80,8 +94,6 @@ type ActionRecord = {
     triggeredCo: boolean;
     brokeBone: boolean;
   };
-  stateBefore: Record<string, unknown>;
-  stateAfter: Record<string, unknown> | null;
   events: string[];
   status: string;
 };
@@ -1995,7 +2007,7 @@ function ActionHistoryWindow() {
             </div>
             <div className="audit-event-meta">
               {record.character && <>{record.character} · </>}{record.actionType} · {record.command}
-              {record.target && <> · Target: {record.target}</>}
+              {record.actionTarget && <> · Target: {record.actionTarget}</>}
               {" · "}{record.status}
               {record.busyDurationMs !== null && <> · Busy {record.busyDurationMs} ms</>}
             </div>
@@ -2020,7 +2032,30 @@ function ActionHistoryWindow() {
             ))}
             <details>
               <summary>Action details</summary>
-              <pre>{JSON.stringify({ outcome: record.outcome, postAttackMomentum: record.postAttackMomentum, skillRanks: record.skillRanks, stateBefore: record.stateBefore, stateAfter: record.stateAfter, events: record.events, commandId: record.commandId, busyStartedAtMs: record.busyStartedAtMs, busyEndedAtMs: record.busyEndedAtMs }, null, 2)}</pre>
+              <pre>{JSON.stringify({
+                outcome: record.outcome,
+                postAttackMomentum: record.postAttackMomentum,
+                skillRanks: record.skillRanks,
+                actionTarget: record.actionTarget,
+                encumbrance: record.encumbrance,
+                fatigue: record.fatigue,
+                fatigueAfter: record.fatigueAfter,
+                health: record.health,
+                healthMax: record.healthMax,
+                healthPoints: record.healthPoints,
+                hydrationCondition: record.hydrationCondition,
+                lighting: record.lighting,
+                position: record.position,
+                satiation: record.satiation,
+                stance: record.stance,
+                stunned: record.stunned,
+                target: record.target,
+                wieldedItems: record.wieldedItems,
+                events: record.events,
+                commandId: record.commandId,
+                busyStartedAtMs: record.busyStartedAtMs,
+                busyEndedAtMs: record.busyEndedAtMs,
+              }, null, 2)}</pre>
             </details>
           </article>
         ))}

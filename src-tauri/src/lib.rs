@@ -63,7 +63,7 @@ struct ActionRecord {
     action_name: String,
     action_type: String,
     command: String,
-    target: Option<String>,
+    action_target: Option<String>,
     sent_at_ms: i64,
     busy_started_at_ms: Option<i64>,
     busy_ended_at_ms: Option<i64>,
@@ -73,10 +73,30 @@ struct ActionRecord {
     #[serde(default)]
     skill_ranks: Option<ActionSkillRank>,
     outcome: ActionOutcome,
-    state_before: serde_json::Value,
-    state_after: Option<serde_json::Value>,
+    #[serde(flatten)]
+    state_before: ActionStateSnapshot,
+    #[serde(default)]
+    fatigue_after: Option<u8>,
     events: Vec<String>,
     status: String,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct ActionStateSnapshot {
+    encumbrance: Option<String>,
+    fatigue: Option<u8>,
+    health: Option<u8>,
+    health_max: Option<u32>,
+    health_points: Option<u32>,
+    hydration_condition: Option<String>,
+    lighting: Option<String>,
+    position: Option<String>,
+    satiation: Option<String>,
+    stance: Option<String>,
+    stunned: Option<bool>,
+    target: Option<String>,
+    wielded_items: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -92,7 +112,7 @@ struct PendingCommand {
     command: String,
     character: Option<String>,
     sent_at_ms: i64,
-    state_before: serde_json::Value,
+    state_before: ActionStateSnapshot,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -940,7 +960,16 @@ fn get_action_history(app: AppHandle) -> Result<Vec<ActionRecord>, String> {
                     error
                 )
             })?;
-            let record = serde_json::from_str::<ActionRecord>(&line).map_err(|error| {
+            let value = serde_json::from_str::<serde_json::Value>(&line).map_err(|error| {
+                format!(
+                    "Could not parse action history {} line {}: {}",
+                    path.display(),
+                    index + 1,
+                    error
+                )
+            })?;
+            let value = migrate_legacy_action_snapshot(value);
+            let record = serde_json::from_value::<ActionRecord>(value).map_err(|error| {
                 format!(
                     "Could not parse action history {} line {}: {}",
                     path.display(),
@@ -957,6 +986,78 @@ fn get_action_history(app: AppHandle) -> Result<Vec<ActionRecord>, String> {
         records.drain(..records.len() - 2000);
     }
     Ok(records)
+}
+
+fn migrate_legacy_action_snapshot(mut value: serde_json::Value) -> serde_json::Value {
+    let Some(record) = value.as_object_mut() else {
+        return value;
+    };
+    if let Some(before) = record
+        .remove("stateBefore")
+        .and_then(|value| value.as_object().cloned())
+    {
+        if let Some(action_target) = record.get("target").cloned() {
+            record.entry("actionTarget").or_insert(action_target);
+            record.remove("target");
+        }
+        for (key, value) in before {
+            record.entry(key).or_insert(value);
+        }
+    } else if !record.contains_key("actionTarget") {
+        if let Some(action_target) = record.remove("target") {
+            record.insert("actionTarget".to_string(), action_target);
+        }
+    }
+    if record.get("fatigueAfter").is_none() {
+        if let Some(fatigue) = record
+            .remove("stateAfter")
+            .and_then(|value| value.get("fatigue").cloned())
+        {
+            record.insert("fatigueAfter".to_string(), fatigue);
+        }
+    } else {
+        record.remove("stateAfter");
+    }
+    value
+}
+
+#[cfg(test)]
+mod action_snapshot_migration_tests {
+    use super::*;
+
+    #[test]
+    fn flattens_legacy_action_snapshots_and_keeps_only_post_action_fatigue() {
+        let migrated = migrate_legacy_action_snapshot(serde_json::json!({
+            "target": "command target",
+            "stateBefore": {
+                "fatigue": 61,
+                "health": 100,
+                "target": "reeking recruit",
+                "wieldedItems": { "left": "a boison axe" }
+            },
+            "stateAfter": {
+                "fatigue": 58,
+                "health": 99
+            }
+        }));
+
+        assert_eq!(migrated["actionTarget"], "command target");
+        assert_eq!(migrated["target"], "reeking recruit");
+        assert_eq!(migrated["fatigue"], 61);
+        assert_eq!(migrated["fatigueAfter"], 58);
+        assert_eq!(migrated["health"], 100);
+        assert_eq!(migrated["wieldedItems"]["left"], "a boison axe");
+        assert!(migrated.get("stateBefore").is_none());
+        assert!(migrated.get("stateAfter").is_none());
+
+        let current = migrate_legacy_action_snapshot(serde_json::json!({
+            "actionTarget": "dummy",
+            "target": "reeking recruit",
+            "fatigue": 61
+        }));
+        assert_eq!(current["actionTarget"], "dummy");
+        assert_eq!(current["target"], "reeking recruit");
+    }
 }
 
 #[tauri::command]
@@ -977,29 +1078,27 @@ fn parser_snapshot(parser: &ParserState) -> ParserSnapshot {
     }
 }
 
-fn action_state_snapshot(parser: &ParserState) -> serde_json::Value {
+fn action_state_snapshot(parser: &ParserState) -> ActionStateSnapshot {
     parser
         .active_character
         .as_ref()
         .and_then(|name| parser.characters.get(name))
-        .map(|character| {
-            serde_json::json!({
-                "health": character.health_percent,
-                "healthPoints": character.health_current,
-                "healthMax": character.health_max,
-                "fatigue": character.fatigue_percent,
-                "satiation": character.satiation_status,
-                "encumbrance": character.encumbrance_status,
-                "lighting": character.lighting,
-                "stance": character.stance,
-                "target": character.target,
-                "position": character.position,
-                "stunned": character.stunned,
-                "hydrationCondition": character.hydration_condition,
-                "wieldedItems": character.wielded_items
-            })
+        .map(|character| ActionStateSnapshot {
+            encumbrance: character.encumbrance_status.clone(),
+            fatigue: character.fatigue_percent,
+            health: character.health_percent,
+            health_max: character.health_max,
+            health_points: character.health_current,
+            hydration_condition: character.hydration_condition.clone(),
+            lighting: character.lighting.clone(),
+            position: character.position.clone(),
+            satiation: character.satiation_status.clone(),
+            stance: character.stance.clone(),
+            stunned: character.stunned,
+            target: character.target.clone(),
+            wielded_items: character.wielded_items.clone(),
         })
-        .unwrap_or_else(|| serde_json::json!({}))
+        .unwrap_or_default()
 }
 
 fn dual_axes_action(command: &str) -> Option<(&'static str, &'static str)> {
@@ -1118,7 +1217,7 @@ fn make_action_record(
         action_name: action_name.to_string(),
         action_type: action_type.to_string(),
         command: pending.command,
-        target,
+        action_target: target,
         sent_at_ms: pending.sent_at_ms,
         busy_started_at_ms: None,
         busy_ended_at_ms: None,
@@ -1127,7 +1226,7 @@ fn make_action_record(
         skill_ranks: None,
         outcome: ActionOutcome::default(),
         state_before: pending.state_before,
-        state_after: None,
+        fatigue_after: None,
         events: vec!["command.sent".to_string()],
         status: "sent".to_string(),
     }
@@ -1159,7 +1258,7 @@ fn begin_action_command(
     if let Some((action_name, action_type)) = classified {
         if let Some(mut previous) = parser.active_action.take() {
             previous.status = "superseded".to_string();
-            previous.state_after = Some(action_state_snapshot(&parser));
+            previous.fatigue_after = action_state_snapshot(&parser).fatigue;
             parser.action_updates.push(previous);
         }
         parser.pending_command = Some(pending.clone());
@@ -1427,9 +1526,9 @@ fn update_action_outcome(action: &mut ActionRecord, line: &str, is_result_line: 
     action.outcome.broke_bone |= (lower.contains("break") || lower.contains("broken"))
         && lower.contains("bone")
         || lower.contains("fracture");
-    if action.target.is_none() && action.action_type != "combat.defense" {
+    if action.action_target.is_none() && action.action_type != "combat.defense" {
         if let Some(target) = infer_combat_target(line) {
-            action.target = Some(target);
+            action.action_target = Some(target);
         }
     }
 }
@@ -1464,7 +1563,7 @@ fn ensure_action_for_result(
         if result_kind == "combat.defense" {
             action.action_name = "Defensive Action".to_string();
             action.action_type = "combat.defense".to_string();
-            action.target = action.character.clone();
+            action.action_target = action.character.clone();
         } else if let Some((action_name, action_type)) = classified {
             action.action_name = action_name.to_string();
             action.action_type = action_type.to_string();
@@ -1498,7 +1597,7 @@ fn ensure_action_for_result(
             let mut action = make_action_record(pending, name, kind);
             set_action_momentum(&mut action, parser.dual_axes_momentum);
             if result_kind == "combat.defense" {
-                action.target = action.character.clone();
+                action.action_target = action.character.clone();
             }
             action.status = "result_received".to_string();
             parser.active_action = Some(action.clone());
@@ -1553,7 +1652,12 @@ fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_res
             action.status = "result_received".to_string();
         }
         if synthetic_defense {
-            action.state_after = state_after;
+            if let Some(state_after) = state_after {
+                action.fatigue_after = state_after.fatigue;
+                if state_after.target.is_some() {
+                    action.state_before.target = state_after.target;
+                }
+            }
             action.status = "completed".to_string();
         }
         parser.action_updates.push(action.clone());
@@ -1684,7 +1788,12 @@ fn push_parser_event(
             action.busy_ended_at_ms = Some(timestamp_ms);
             let start = action.busy_started_at_ms.unwrap_or(action.sent_at_ms);
             action.busy_duration_ms = Some(timestamp_ms.saturating_sub(start));
-            action.state_after = action_state_after;
+            if let Some(state_after) = action_state_after {
+                action.fatigue_after = state_after.fatigue;
+                if state_after.target.is_some() {
+                    action.state_before.target = state_after.target;
+                }
+            }
             action.status = "completed".to_string();
         }
         parser.action_updates.push(action.clone());
@@ -4642,6 +4751,7 @@ mod tests {
                 health_percent: Some(94),
                 fatigue_percent: Some(61),
                 stance: Some("normal".to_string()),
+                target: Some("reeking recruit".to_string()),
                 ..CharacterState::default()
             },
         );
@@ -4658,7 +4768,8 @@ mod tests {
         let action = parser.action_updates.last().unwrap();
         assert_eq!(action.action_name, "Dual Axes Harrowing");
         assert_eq!(action.action_type, "dual_axes.harrowing");
-        assert_eq!(action.target.as_deref(), Some("dummy"));
+        assert_eq!(action.action_target.as_deref(), Some("dummy"));
+        assert_eq!(action.state_before.target.as_deref(), Some("dummy"));
         assert_eq!(action.outcome.success, Some(72));
         assert_eq!(action.outcome.roll, Some(41));
         assert_eq!(action.outcome.hit, Some(true));
@@ -4682,10 +4793,17 @@ mod tests {
                 .iter()
                 .any(|event| event == "character.busy.ended")
         );
-        assert_eq!(action.state_before["health"], 94);
-        assert!(action.state_after.is_some());
+        assert_eq!(action.state_before.health, Some(94));
+        assert_eq!(action.fatigue_after, Some(61));
         let serialized = serde_json::to_value(action).unwrap();
         assert_eq!(serialized["actionType"], "dual_axes.harrowing");
+        assert_eq!(serialized["health"], 94);
+        assert_eq!(serialized["fatigue"], 61);
+        assert_eq!(serialized["fatigueAfter"], 61);
+        assert_eq!(serialized["target"], "dummy");
+        assert_eq!(serialized["actionTarget"], "dummy");
+        assert!(serialized.get("stateBefore").is_none());
+        assert!(serialized.get("stateAfter").is_none());
         assert_eq!(serialized["outcome"]["triggeredCo"], true);
         assert_eq!(
             serialized["busyDurationMs"],
@@ -4785,9 +4903,17 @@ mod tests {
         assert_eq!(absorbed.len(), 1);
         assert_eq!(absorbed[0].damage, "The impact is absorbed by your armor");
         assert_eq!(absorbed[0].location, None);
-        assert_eq!(action.state_before["wieldedItems"]["left"], "a boison axe");
+        assert_eq!(
+            action
+                .state_before
+                .wielded_items
+                .get("left")
+                .map(String::as_str),
+            Some("a boison axe")
+        );
         let serialized_action = serde_json::to_value(action).unwrap();
         assert_eq!(serialized_action["skillRanks"], 12);
+        assert_eq!(serialized_action["wieldedItems"]["left"], "a boison axe");
         let mut legacy_action = serialized_action;
         legacy_action["skillRanks"] = serde_json::json!({ "Combat": "12" });
         let legacy_action: ActionRecord = serde_json::from_value(legacy_action).unwrap();
@@ -4795,7 +4921,9 @@ mod tests {
             legacy_action.skill_ranks,
             Some(ActionSkillRank::LegacyRanks(ranks)) if ranks.get("Combat").map(String::as_str) == Some("12")
         ));
-        assert!(action.state_before.get("busy").is_none());
+        let serialized_action = serde_json::to_value(action).unwrap();
+        assert!(serialized_action.get("busy").is_none());
+        assert!(serialized_action.get("stateBefore").is_none());
         assert_eq!(
             parser
                 .offensive_colors
@@ -4827,7 +4955,7 @@ mod tests {
         let action = parser.action_updates.last().unwrap();
         assert_eq!(action.action_type, "combat.defense");
         assert_eq!(action.action_name, "Defensive Action");
-        assert_eq!(action.target.as_deref(), Some(character_name));
+        assert_eq!(action.action_target.as_deref(), Some(character_name));
         assert_eq!(action.outcome.success, Some(95));
         assert_eq!(action.outcome.roll, Some(36));
         assert_eq!(action.outcome.hit, Some(false));
@@ -5096,7 +5224,7 @@ mod tests {
                 command: "parry".to_string(),
                 character: parser.active_character.clone(),
                 sent_at_ms: Local::now().timestamp_millis(),
-                state_before: serde_json::json!({}),
+                state_before: ActionStateSnapshot::default(),
             });
             process_input_chunk(
                 &mut parser,
