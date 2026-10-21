@@ -48,7 +48,10 @@ processed only after a complete line ending, even when multiple records arrive
 in one TCP read;
 condition-based wound, fatigue, satiation, hydration, and encumbrance information;
 stance, busy, prone/standing, combat and stun changes; combat hit/miss and
-the Cunning Opportunist message. Numeric skill ranks from the `skills`
+the Cunning Opportunist message. Action history attributes a stun only when a
+red target-stun message immediately precedes a successful offensive hit on
+that same target; a "no longer stunned" message does not count. Numeric skill
+ranks from the `skills`
 response are tracked per character and shown in Character State, while the
 complete response remains available for inspection. Wound condition is
 updated from the character's `cond` response; room-wide damage text is not

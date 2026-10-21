@@ -212,6 +212,7 @@ struct ParserState {
     action_updates: Vec<ActionRecord>,
     offensive_colors: BTreeMap<String, String>,
     dual_axes_momentum: Option<u8>,
+    preceding_red_stun_target: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1406,7 +1407,64 @@ fn strip_location_article(location: &str) -> &str {
     .unwrap_or(location)
 }
 
-fn update_action_outcome(action: &mut ActionRecord, line: &str, is_result_line: bool) {
+fn is_cunning_opportunist_trigger(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    ["his", "her", "its", "their"]
+        .iter()
+        .any(|pronoun| lower.contains(&format!("you exploit a gap in {pronoun} defenses")))
+}
+
+fn html_font_color(line: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    let tag_start = lower.rfind("<font")?;
+    let tag_end = line[tag_start..].find('>')? + tag_start;
+    let tag = &line[tag_start..tag_end];
+    let lower_tag = tag.to_ascii_lowercase();
+    let color_index = lower_tag.find("color")? + "color".len();
+    let attribute = tag.get(color_index..)?.trim_start();
+    let value = attribute.strip_prefix('=')?.trim_start();
+    let quote = value.chars().next()?;
+    let color = if quote == '"' || quote == '\'' {
+        let value = &value[quote.len_utf8()..];
+        value.get(..value.find(quote)?)?
+    } else {
+        value
+            .split(|character: char| character.is_whitespace() || character == '>')
+            .next()?
+    };
+    (!color.is_empty()).then(|| color.to_ascii_lowercase())
+}
+
+fn normalize_combatant_name(name: &str) -> String {
+    let name = name.trim().trim_matches(['.', '!', '?', ',']).trim();
+    let lower = name.to_ascii_lowercase();
+    for article in ["the ", "a ", "an "] {
+        if lower.starts_with(article) {
+            return name[article.len()..].trim().to_ascii_lowercase();
+        }
+    }
+    lower
+}
+
+fn red_stun_target(source_line: &str, line: &str) -> Option<String> {
+    if !matches!(html_font_color(source_line)?.as_str(), "red" | "#ff0000") {
+        return None;
+    }
+    let lower = line.to_ascii_lowercase();
+    let marker = [" has been stunned", " is now stunned", " is stunned"]
+        .into_iter()
+        .filter_map(|marker| lower.find(marker).map(|index| (index, marker)))
+        .min_by_key(|(index, _)| *index)?;
+    let name = line[..marker.0].trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+fn update_action_outcome(
+    action: &mut ActionRecord,
+    line: &str,
+    is_result_line: bool,
+    preceding_red_stun_target: Option<&str>,
+) {
     if line.contains("[Success:") && !is_result_line {
         return;
     }
@@ -1438,11 +1496,21 @@ fn update_action_outcome(action: &mut ActionRecord, line: &str, is_result_line: 
     }
     action.outcome.crit |= lower.contains("critical hit");
     action.outcome.caused_bleeding |= lower.contains("bleed");
-    action.outcome.caused_stun |= lower.contains("stun");
+    if is_result_line {
+        action.outcome.caused_stun = action.action_type != "combat.defense"
+            && is_combat_action_type(&action.action_type)
+            && action.outcome.hit == Some(true)
+            && preceding_red_stun_target.is_some_and(|stun_target| {
+                infer_combat_target(line).is_some_and(|attack_target| {
+                    normalize_combatant_name(stun_target)
+                        == normalize_combatant_name(&attack_target)
+                })
+            });
+    }
     action.outcome.caused_knockdown |= lower.contains("knock")
         || lower.contains("knocks it sprawling")
         || lower.contains("to the ground");
-    action.outcome.triggered_co |= lower.contains("exploit a gap in its defenses");
+    action.outcome.triggered_co |= is_cunning_opportunist_trigger(line);
     action.outcome.broke_bone |= (lower.contains("break") || lower.contains("broken"))
         && lower.contains("bone")
         || lower.contains("fracture");
@@ -1549,7 +1617,12 @@ fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_res
             .is_some_and(|action| action.command == "defense");
     let state_after = synthetic_defense.then(|| action_state_snapshot(parser));
     if let Some(action) = parser.active_action.as_mut() {
-        update_action_outcome(action, parsed_line, is_result_line);
+        update_action_outcome(
+            action,
+            parsed_line,
+            is_result_line,
+            parser.preceding_red_stun_target.as_deref(),
+        );
         if action.outcome.attack.is_some() {
             action.skill_ranks = action
                 .character
@@ -2119,6 +2192,7 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
     if line.is_empty() {
         return;
     }
+    let current_red_stun_target = red_stun_target(source_line, &line);
     let lower = line.to_lowercase();
     let now = Local::now().timestamp_millis();
     ensure_action_for_busy_start(parser, &line, now);
@@ -2843,7 +2917,7 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
         );
     }
 
-    if lower.contains("exploit a gap in its defenses") {
+    if is_cunning_opportunist_trigger(&line) {
         push_parser_event(
             parser,
             "trait.cunning_opportunist",
@@ -2882,6 +2956,7 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
             );
         }
     }
+    parser.preceding_red_stun_target = current_red_stun_target;
 }
 
 fn infer_combat_target(line: &str) -> Option<String> {
@@ -4173,7 +4248,7 @@ mod tests {
         );
         process_input_chunk(
             &mut parser,
-            "You exploit a gap in its defenses, striking again! It suffers a major bruise.\r\nYou are no longer busy.\r\n",
+            "You exploit a gap in her defenses, striking again! It suffers a major bruise.\r\nYou are no longer busy.\r\n",
         );
 
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
@@ -4670,7 +4745,7 @@ mod tests {
             let mut parser = parser.lock().unwrap();
             process_input_chunk(
                 &mut parser,
-                "<font color=\"red\">[Success: 72, Roll: 41] You deliver a rapid, alternating sequence of heavy chops with your paired axes into a dummy! It suffers a severe cut to its torso. It suffers a bruise to its arm.</font>\rYou exploit a gap in its defenses, striking again!\rYou will be busy for one more second.\rYou are no longer busy.\r",
+                "<font color=\"red\">[Success: 72, Roll: 41] You deliver a rapid, alternating sequence of heavy chops with your paired axes into a dummy! It suffers a severe cut to its torso. It suffers a bruise to its arm.</font>\rYou exploit a gap in his defenses, striking again!\rYou will be busy for one more second.\rYou are no longer busy.\r",
             );
         }
 
@@ -4697,6 +4772,12 @@ mod tests {
                 .any(|event| event == "combat.attack.hit")
         );
         assert!(
+            parser
+                .events
+                .iter()
+                .any(|event| event.event_type == "trait.cunning_opportunist")
+        );
+        assert!(
             action
                 .events
                 .iter()
@@ -4719,6 +4800,92 @@ mod tests {
             action.busy_duration_ms.unwrap()
         );
         assert!(serialized.get("message").is_none());
+    }
+
+    #[test]
+    fn records_stun_only_for_a_red_pre_attack_message_on_the_hit_target() {
+        fn caused_stun(
+            stun_line: Option<&str>,
+            intervening_line: Option<&str>,
+            attack: &str,
+        ) -> bool {
+            let character_name = "Launrentinus Aelius";
+            let parser = Arc::new(Mutex::new(ParserState {
+                active_character: Some(character_name.to_string()),
+                offensive_colors: BTreeMap::from([(
+                    character_name.to_string(),
+                    "#00cd20".to_string(),
+                )]),
+                ..ParserState::default()
+            }));
+            parser.lock().unwrap().characters.insert(
+                character_name.to_string(),
+                CharacterState {
+                    name: character_name.to_string(),
+                    offensive_color: Some("#00cd20".to_string()),
+                    ..CharacterState::default()
+                },
+            );
+            begin_action_command(&parser, "command_stun_test", "ofcht decaying recruit").unwrap();
+
+            let mut lines = Vec::new();
+            if let Some(stun_line) = stun_line {
+                lines.push(stun_line);
+            }
+            if let Some(intervening_line) = intervening_line {
+                lines.push(intervening_line);
+            }
+            lines.push(attack);
+            process_input_chunk(
+                &mut parser.lock().unwrap(),
+                &format!("{}\r", lines.join("\r")),
+            );
+
+            let parser = parser.lock().unwrap();
+            let action = parser
+                .action_updates
+                .iter()
+                .rev()
+                .find(|action| action.command_id == "command_stun_test")
+                .unwrap();
+            action.outcome.caused_stun
+        }
+
+        let stun = "<font color=\"red\">The decaying recruit is stunned!</font>";
+        let hit = "<font color=\"#00CD20\">[Success: 5, Roll: 26] You pivot smoothly, snapping a chop into a decaying recruit with your axe!</font>";
+        let miss = "<font color=\"#00CD20\">[Success: 5, Roll: 26] You pivot smoothly, snapping a chop at a decaying recruit, but miss.</font>";
+
+        assert_eq!(
+            red_stun_target(stun, &clean_game_line(stun)).as_deref(),
+            Some("The decaying recruit")
+        );
+        assert_eq!(
+            infer_combat_target(&clean_game_line(hit)).as_deref(),
+            Some("decaying recruit")
+        );
+        assert!(caused_stun(Some(stun), None, hit));
+        assert!(!caused_stun(
+            Some("<font color=\"red\">A reeking recruit is stunned!</font>"),
+            None,
+            hit
+        ));
+        assert!(!caused_stun(Some(stun), None, miss));
+        assert!(!caused_stun(
+            Some("<font color=\"red\">The decaying recruit is no longer stunned.</font>"),
+            None,
+            hit
+        ));
+        assert!(!caused_stun(
+            Some("<font color=\"#00CD20\">The decaying recruit is stunned!</font>"),
+            None,
+            hit
+        ));
+        assert!(!caused_stun(
+            Some(stun),
+            Some("You hear a distant shout."),
+            hit
+        ));
+        assert!(!caused_stun(None, None, hit));
     }
 
     #[test]
