@@ -104,17 +104,17 @@ than copying the character's full skill table.
 
 ## Action history and outcomes (Phase 4)
 
-The **Tools → Audit / action history → Actions** view stores combat and
-non-combat skill actions separately in the app's local data folder:
-combat in `combat.jsonl`, non-combat in `noncombat.jsonl`. Action records
+The **Tools → Audit / action history → Actions** view separates combat
+offensive, combat defense, and non-combat skill actions in the app's local data
+folder: offensive combat in `combat-offensive.jsonl`, defensive combat in
+`combat-defensive.jsonl`, and non-combat in `noncombat.jsonl`. Action records
 include the character, sent command and ID, classified action type, target,
 parsed success/roll and combat flags, flattened pre-action character fields
 (including wielded items), the latest tracked target captured when the action
 completes, post-action fatigue, related parser events, and busy timing through
-`You are no longer busy.` The command's target is stored separately as
-`actionTarget`; `target` is the character's tracked target. A no-longer-busy
-response also completes an action when the latest parsed character state
-already says the character is not busy. Combat outcomes
+`You are no longer busy.` The `target` field contains the character's tracked
+target. A no-longer-busy response also completes an action when the latest
+parsed character state already says the character is not busy. Combat outcomes
 retain the cleaned complete attack line and any parsed
 damage descriptions with locations, or an absorption message when no wound
 description is present. Combat records also retain the specific action's rank.

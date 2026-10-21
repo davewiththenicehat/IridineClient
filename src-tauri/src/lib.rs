@@ -63,7 +63,6 @@ struct ActionRecord {
     action_name: String,
     action_type: String,
     command: String,
-    action_target: Option<String>,
     sent_at_ms: i64,
     busy_started_at_ms: Option<i64>,
     busy_ended_at_ms: Option<i64>,
@@ -71,7 +70,7 @@ struct ActionRecord {
     #[serde(default)]
     post_attack_momentum: Option<u8>,
     #[serde(default)]
-    skill_ranks: Option<ActionSkillRank>,
+    skill_ranks: Option<u32>,
     outcome: ActionOutcome,
     #[serde(flatten)]
     state_before: ActionStateSnapshot,
@@ -97,13 +96,6 @@ struct ActionStateSnapshot {
     stunned: Option<bool>,
     target: Option<String>,
     wielded_items: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-enum ActionSkillRank {
-    Rank(u32),
-    LegacyRanks(BTreeMap<String, String>),
 }
 
 #[derive(Clone)]
@@ -460,12 +452,20 @@ fn persist_offensive_colors(
         .map_err(|error| format!("Could not save offensive action color: {}", error))
 }
 
-fn combat_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+fn combat_offensive_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     let directory = app
         .path()
         .app_data_dir()
         .map_err(|error| format!("Could not locate application data folder: {}", error))?;
-    Ok(directory.join("combat.jsonl"))
+    Ok(directory.join("combat-offensive.jsonl"))
+}
+
+fn combat_defensive_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
+    Ok(directory.join("combat-defensive.jsonl"))
 }
 
 fn noncombat_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
@@ -554,6 +554,10 @@ fn is_combat_action_type(action_type: &str) -> bool {
     action_type.starts_with("combat.") || action_type.starts_with("dual_axes.")
 }
 
+fn is_combat_defense_action_type(action_type: &str) -> bool {
+    action_type == "combat.defense"
+}
+
 fn is_noncombat_action_type(action_type: &str) -> bool {
     action_type.starts_with("noncombat.")
 }
@@ -563,8 +567,10 @@ fn write_action_record(app: &AppHandle, record: ActionRecord) -> Result<(), Stri
         .get_or_init(|| Mutex::new(()))
         .lock()
         .map_err(|_| "Could not lock action history.".to_string())?;
-    let path = if is_combat_action_type(&record.action_type) {
-        combat_history_path(app)?
+    let path = if is_combat_defense_action_type(&record.action_type) {
+        combat_defensive_history_path(app)?
+    } else if is_combat_action_type(&record.action_type) {
+        combat_offensive_history_path(app)?
     } else if is_noncombat_action_type(&record.action_type) {
         noncombat_history_path(app)?
     } else {
@@ -937,7 +943,8 @@ fn get_action_history(app: AppHandle) -> Result<Vec<ActionRecord>, String> {
     let mut latest = BTreeMap::new();
     for path in [
         action_history_path(&app)?,
-        combat_history_path(&app)?,
+        combat_offensive_history_path(&app)?,
+        combat_defensive_history_path(&app)?,
         noncombat_history_path(&app)?,
     ] {
         let file = match fs::File::open(&path) {
@@ -960,16 +967,7 @@ fn get_action_history(app: AppHandle) -> Result<Vec<ActionRecord>, String> {
                     error
                 )
             })?;
-            let value = serde_json::from_str::<serde_json::Value>(&line).map_err(|error| {
-                format!(
-                    "Could not parse action history {} line {}: {}",
-                    path.display(),
-                    index + 1,
-                    error
-                )
-            })?;
-            let value = migrate_legacy_action_snapshot(value);
-            let record = serde_json::from_value::<ActionRecord>(value).map_err(|error| {
+            let record = serde_json::from_str::<ActionRecord>(&line).map_err(|error| {
                 format!(
                     "Could not parse action history {} line {}: {}",
                     path.display(),
@@ -986,78 +984,6 @@ fn get_action_history(app: AppHandle) -> Result<Vec<ActionRecord>, String> {
         records.drain(..records.len() - 2000);
     }
     Ok(records)
-}
-
-fn migrate_legacy_action_snapshot(mut value: serde_json::Value) -> serde_json::Value {
-    let Some(record) = value.as_object_mut() else {
-        return value;
-    };
-    if let Some(before) = record
-        .remove("stateBefore")
-        .and_then(|value| value.as_object().cloned())
-    {
-        if let Some(action_target) = record.get("target").cloned() {
-            record.entry("actionTarget").or_insert(action_target);
-            record.remove("target");
-        }
-        for (key, value) in before {
-            record.entry(key).or_insert(value);
-        }
-    } else if !record.contains_key("actionTarget") {
-        if let Some(action_target) = record.remove("target") {
-            record.insert("actionTarget".to_string(), action_target);
-        }
-    }
-    if record.get("fatigueAfter").is_none() {
-        if let Some(fatigue) = record
-            .remove("stateAfter")
-            .and_then(|value| value.get("fatigue").cloned())
-        {
-            record.insert("fatigueAfter".to_string(), fatigue);
-        }
-    } else {
-        record.remove("stateAfter");
-    }
-    value
-}
-
-#[cfg(test)]
-mod action_snapshot_migration_tests {
-    use super::*;
-
-    #[test]
-    fn flattens_legacy_action_snapshots_and_keeps_only_post_action_fatigue() {
-        let migrated = migrate_legacy_action_snapshot(serde_json::json!({
-            "target": "command target",
-            "stateBefore": {
-                "fatigue": 61,
-                "health": 100,
-                "target": "reeking recruit",
-                "wieldedItems": { "left": "a boison axe" }
-            },
-            "stateAfter": {
-                "fatigue": 58,
-                "health": 99
-            }
-        }));
-
-        assert_eq!(migrated["actionTarget"], "command target");
-        assert_eq!(migrated["target"], "reeking recruit");
-        assert_eq!(migrated["fatigue"], 61);
-        assert_eq!(migrated["fatigueAfter"], 58);
-        assert_eq!(migrated["health"], 100);
-        assert_eq!(migrated["wieldedItems"]["left"], "a boison axe");
-        assert!(migrated.get("stateBefore").is_none());
-        assert!(migrated.get("stateAfter").is_none());
-
-        let current = migrate_legacy_action_snapshot(serde_json::json!({
-            "actionTarget": "dummy",
-            "target": "reeking recruit",
-            "fatigue": 61
-        }));
-        assert_eq!(current["actionTarget"], "dummy");
-        assert_eq!(current["target"], "reeking recruit");
-    }
 }
 
 #[tauri::command]
@@ -1205,11 +1131,6 @@ fn make_action_record(
     action_name: &str,
     action_type: &str,
 ) -> ActionRecord {
-    let target = pending
-        .command
-        .split_once(char::is_whitespace)
-        .map(|(_, target)| target.trim().to_string())
-        .filter(|target| !target.is_empty());
     ActionRecord {
         id: format!("action_{}", pending.command_id),
         command_id: pending.command_id,
@@ -1217,7 +1138,6 @@ fn make_action_record(
         action_name: action_name.to_string(),
         action_type: action_type.to_string(),
         command: pending.command,
-        action_target: target,
         sent_at_ms: pending.sent_at_ms,
         busy_started_at_ms: None,
         busy_ended_at_ms: None,
@@ -1526,11 +1446,6 @@ fn update_action_outcome(action: &mut ActionRecord, line: &str, is_result_line: 
     action.outcome.broke_bone |= (lower.contains("break") || lower.contains("broken"))
         && lower.contains("bone")
         || lower.contains("fracture");
-    if action.action_target.is_none() && action.action_type != "combat.defense" {
-        if let Some(target) = infer_combat_target(line) {
-            action.action_target = Some(target);
-        }
-    }
 }
 
 fn ensure_action_for_result(
@@ -1563,7 +1478,6 @@ fn ensure_action_for_result(
         if result_kind == "combat.defense" {
             action.action_name = "Defensive Action".to_string();
             action.action_type = "combat.defense".to_string();
-            action.action_target = action.character.clone();
         } else if let Some((action_name, action_type)) = classified {
             action.action_name = action_name.to_string();
             action.action_type = action_type.to_string();
@@ -1596,9 +1510,6 @@ fn ensure_action_for_result(
             };
             let mut action = make_action_record(pending, name, kind);
             set_action_momentum(&mut action, parser.dual_axes_momentum);
-            if result_kind == "combat.defense" {
-                action.action_target = action.character.clone();
-            }
             action.status = "result_received".to_string();
             parser.active_action = Some(action.clone());
             parser.action_updates.push(action);
@@ -1645,8 +1556,7 @@ fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_res
                 .as_ref()
                 .and_then(|name| parser.characters.get(name))
                 .and_then(|character| character.skills.get(&action.action_name))
-                .and_then(|rank| rank.parse::<u32>().ok())
-                .map(ActionSkillRank::Rank);
+                .and_then(|rank| rank.parse::<u32>().ok());
         }
         if action.outcome.hit.is_some() {
             action.status = "result_received".to_string();
@@ -4768,7 +4678,6 @@ mod tests {
         let action = parser.action_updates.last().unwrap();
         assert_eq!(action.action_name, "Dual Axes Harrowing");
         assert_eq!(action.action_type, "dual_axes.harrowing");
-        assert_eq!(action.action_target.as_deref(), Some("dummy"));
         assert_eq!(action.state_before.target.as_deref(), Some("dummy"));
         assert_eq!(action.outcome.success, Some(72));
         assert_eq!(action.outcome.roll, Some(41));
@@ -4801,7 +4710,7 @@ mod tests {
         assert_eq!(serialized["fatigue"], 61);
         assert_eq!(serialized["fatigueAfter"], 61);
         assert_eq!(serialized["target"], "dummy");
-        assert_eq!(serialized["actionTarget"], "dummy");
+        assert!(serialized.get("actionTarget").is_none());
         assert!(serialized.get("stateBefore").is_none());
         assert!(serialized.get("stateAfter").is_none());
         assert_eq!(serialized["outcome"]["triggeredCo"], true);
@@ -4878,10 +4787,7 @@ mod tests {
         let parser = parser.lock().unwrap();
         let action = parser.action_updates.last().unwrap();
         assert_eq!(action.outcome.success, Some(5));
-        assert!(matches!(
-            action.skill_ranks.as_ref(),
-            Some(ActionSkillRank::Rank(12))
-        ));
+        assert_eq!(action.skill_ranks, Some(12));
         assert_eq!(
             action.outcome.attack.as_deref(),
             Some(
@@ -4914,14 +4820,6 @@ mod tests {
         let serialized_action = serde_json::to_value(action).unwrap();
         assert_eq!(serialized_action["skillRanks"], 12);
         assert_eq!(serialized_action["wieldedItems"]["left"], "a boison axe");
-        let mut legacy_action = serialized_action;
-        legacy_action["skillRanks"] = serde_json::json!({ "Combat": "12" });
-        let legacy_action: ActionRecord = serde_json::from_value(legacy_action).unwrap();
-        assert!(matches!(
-            legacy_action.skill_ranks,
-            Some(ActionSkillRank::LegacyRanks(ranks)) if ranks.get("Combat").map(String::as_str) == Some("12")
-        ));
-        let serialized_action = serde_json::to_value(action).unwrap();
         assert!(serialized_action.get("busy").is_none());
         assert!(serialized_action.get("stateBefore").is_none());
         assert_eq!(
@@ -4955,7 +4853,6 @@ mod tests {
         let action = parser.action_updates.last().unwrap();
         assert_eq!(action.action_type, "combat.defense");
         assert_eq!(action.action_name, "Defensive Action");
-        assert_eq!(action.action_target.as_deref(), Some(character_name));
         assert_eq!(action.outcome.success, Some(95));
         assert_eq!(action.outcome.roll, Some(36));
         assert_eq!(action.outcome.hit, Some(false));
@@ -5182,7 +5079,10 @@ mod tests {
     #[test]
     fn detects_combat_by_learned_color_and_noncombat_by_untagged_result() {
         assert!(is_combat_action_type("combat.unclassified"));
+        assert!(!is_combat_defense_action_type("combat.unclassified"));
+        assert!(is_combat_defense_action_type("combat.defense"));
         assert!(is_combat_action_type("dual_axes.harrowing"));
+        assert!(!is_combat_defense_action_type("dual_axes.harrowing"));
         assert!(!is_combat_action_type("noncombat.unclassified"));
         assert!(is_noncombat_action_type("noncombat.unclassified"));
 

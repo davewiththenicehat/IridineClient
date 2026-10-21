@@ -60,13 +60,12 @@ type ActionRecord = {
   actionName: string;
   actionType: string;
   command: string;
-  actionTarget: string | null;
   sentAtMs: number;
   busyStartedAtMs: number | null;
   busyEndedAtMs: number | null;
   busyDurationMs: number | null;
   postAttackMomentum?: number | null;
-  skillRanks?: number | Record<string, string> | null;
+  skillRanks?: number | null;
   encumbrance: string | null;
   fatigue: number | null;
   health: number | null;
@@ -1910,17 +1909,20 @@ function mergeActionRecords(existing: ActionRecord[], incoming: ActionRecord[]) 
   return [...records.values()].sort((a, b) => a.sentAtMs - b.sentAtMs).slice(-2000);
 }
 
-type ActionHistoryTab = "combat" | "noncombat" | "unclassified";
+type ActionHistoryTab = "combat-offensive" | "combat-defense" | "noncombat" | "unclassified";
 
 function getActionHistoryTab(record: ActionRecord): ActionHistoryTab {
-  if (record.actionType === "action.unclassified" || record.actionType.endsWith(".unclassified")) {
-    return "unclassified";
+  if (record.actionType === "combat.defense") {
+    return "combat-defense";
   }
   if (record.actionType.startsWith("combat.") || record.actionType.startsWith("dual_axes.")) {
-    return "combat";
+    return "combat-offensive";
   }
   if (record.actionType.startsWith("noncombat.")) {
     return "noncombat";
+  }
+  if (record.actionType === "action.unclassified" || record.actionType.endsWith(".unclassified")) {
+    return "unclassified";
   }
   return "unclassified";
 }
@@ -1928,9 +1930,10 @@ function getActionHistoryTab(record: ActionRecord): ActionHistoryTab {
 function ActionHistoryWindow() {
   const [records, setRecords] = useState<ActionRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<ActionHistoryTab>("combat");
+  const [activeTab, setActiveTab] = useState<ActionHistoryTab>("combat-offensive");
   const tabs: { id: ActionHistoryTab; label: string }[] = [
-    { id: "combat", label: "Combat" },
+    { id: "combat-offensive", label: "Combat Offensive" },
+    { id: "combat-defense", label: "Combat Defense" },
     { id: "noncombat", label: "Non-combat" },
     { id: "unclassified", label: "Unclassified" },
   ];
@@ -1998,7 +2001,7 @@ function ActionHistoryWindow() {
       </div>
       {error && <div className="audit-error">{error}</div>}
       <div className="audit-content">
-        {visibleRecords.length === 0 && <div className="audit-empty">No {activeTab === "noncombat" ? "non-combat" : activeTab} action records yet.</div>}
+        {visibleRecords.length === 0 && <div className="audit-empty">No {tabs.find((tab) => tab.id === activeTab)?.label ?? activeTab} action records yet.</div>}
         {[...visibleRecords].reverse().map((record) => (
           <article className="audit-event action-record" key={record.id}>
             <div className="audit-event-heading">
@@ -2007,7 +2010,6 @@ function ActionHistoryWindow() {
             </div>
             <div className="audit-event-meta">
               {record.character && <>{record.character} · </>}{record.actionType} · {record.command}
-              {record.actionTarget && <> · Target: {record.actionTarget}</>}
               {" · "}{record.status}
               {record.busyDurationMs !== null && <> · Busy {record.busyDurationMs} ms</>}
             </div>
@@ -2036,7 +2038,6 @@ function ActionHistoryWindow() {
                 outcome: record.outcome,
                 postAttackMomentum: record.postAttackMomentum,
                 skillRanks: record.skillRanks,
-                actionTarget: record.actionTarget,
                 encumbrance: record.encumbrance,
                 fatigue: record.fatigue,
                 fatigueAfter: record.fatigueAfter,
