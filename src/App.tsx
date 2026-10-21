@@ -2006,7 +2006,7 @@ function ActionHistoryWindow() {
           <article className="audit-event action-record" key={record.id}>
             <div className="audit-event-heading">
               <span className="audit-event-type">{record.actionName}</span>
-              <span>{formatRawTimestamp(record.sentAtMs)}</span>
+              <span>{formatLocalTimestamp(record.sentAtMs)}</span>
             </div>
             <div className="audit-event-meta">
               {record.character && <>{record.character} · </>}{record.actionType} · {record.command}
@@ -2067,6 +2067,13 @@ function ActionHistoryWindow() {
 
 function formatRawTimestamp(timestamp: number) {
   return new Date(timestamp).toISOString().replace("T", " ").replace("Z", "");
+}
+
+function formatLocalTimestamp(timestamp: number) {
+  const date = new Date(timestamp);
+  const pad = (value: number, length = 2) => String(value).padStart(length, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+    + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
 }
 
 function formatTimestamp(timestamp: number) {

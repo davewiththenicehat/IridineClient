@@ -116,7 +116,8 @@ parsed success/roll and combat flags, flattened pre-action character fields
 (including wielded items), the latest tracked target captured when the action
 completes, post-action fatigue, related parser events, and busy timing through
 `You are no longer busy.` The `target` field contains the character's tracked
-target. A no-longer-busy response also completes an action when the latest
+target. The Actions window displays timestamps in the computer's local time.
+A no-longer-busy response also completes an action when the latest
 parsed character state already says the character is not busy. Combat outcomes
 retain the cleaned complete attack line and any parsed
 damage descriptions with locations, or an absorption message when no wound
