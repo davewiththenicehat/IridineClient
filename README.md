@@ -70,6 +70,10 @@ standard busy message, elapsed seconds, player-screen patterns, raw-stream
 patterns, or looping a selected range of action numbers a specified number of
 additional times. Scripts restart at their first action when they reach the
 end. The same action and loop controls are available in trigger action lists.
+Each script and trigger action can optionally repeat on failure (unchecked by
+default). When enabled, an action repeats if its `[Success: #, Roll: #]` result
+has a roll equal to or lower than its success value; a higher roll advances to
+the next step.
 Scripts can be created, renamed, and assigned triggers; individual scripts and
 triggers can be imported from and exported to JSON. The default folders are
 `Documents/Iridine Client/Automation/Scripts` and

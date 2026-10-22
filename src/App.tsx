@@ -2114,6 +2114,7 @@ type AutomationStepPreview = {
   action: string;
   waitKind: AutomationWaitKind;
   waitValue: string;
+  repeatOnFail?: boolean;
   loopStart?: number;
   loopEnd?: number;
   loopCount?: string;
@@ -2195,6 +2196,7 @@ function isAutomationStep(value: unknown): value is AutomationStepPreview {
     && typeof step.action === "string"
     && ["busy", "seconds", "screen-text", "raw-text", "loop"].includes(String(step.waitKind))
     && typeof step.waitValue === "string"
+    && (step.repeatOnFail === undefined || typeof step.repeatOnFail === "boolean")
     && (step.loopStart === undefined || typeof step.loopStart === "number")
     && (step.loopEnd === undefined || typeof step.loopEnd === "number")
     && (step.loopCount === undefined || typeof step.loopCount === "string");
@@ -2374,6 +2376,7 @@ function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationS
     ...data,
     scripts: data.scripts.map((script) => ({
       ...script,
+      steps: script.steps.map((step) => ({ ...step, repeatOnFail: step.repeatOnFail ?? false })),
       disableTriggerOnStopIds: script.disableTriggerOnStopIds
         ?? [...script.enabledTriggerIds],
     })),
@@ -2392,10 +2395,10 @@ function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationS
           stateValue: "15",
           value: "",
         }],
-        steps: trigger.steps ?? [
+        steps: (trigger.steps ?? [
           { id: 1, action: "rest", waitKind: "busy", waitValue: "" },
           { id: 2, action: "", waitKind: "busy", waitValue: "" },
-        ],
+        ]).map((step) => ({ ...step, repeatOnFail: step.repeatOnFail ?? false })),
         afterTrigger: trigger.afterTrigger ?? "resume",
         switchScriptId: trigger.switchScriptId ?? data.scripts[1]?.id ?? data.scripts[0]?.id ?? null,
       }))
@@ -2471,6 +2474,8 @@ type AutomationRuntimeWait = {
   deadline: number | null;
   resolved: boolean;
   advanceStep: boolean;
+  repeatOnFail: boolean;
+  actionFailed: boolean | null;
   pattern: RegExp | null;
 };
 type AutomationRuntimeOutput = {
@@ -2605,6 +2610,8 @@ class AutomationRuntime {
       deadline: null,
       resolved: false,
       advanceStep: false,
+      repeatOnFail: false,
+      actionFailed: null,
       pattern: null,
     };
     frame.waiting = insertWait;
@@ -2768,6 +2775,7 @@ class AutomationRuntime {
     this.sequence += 1;
     this.outputs.push({ sequence: this.sequence, direction, text });
     if (this.outputs.length > 200) this.outputs.splice(0, this.outputs.length - 200);
+    if (direction === "screen") this.captureActionResult(recentText, eventBoundary);
     this.frames.forEach((frame) => {
       if (frame.waiting && this.isWaitComplete(frame.waiting)) frame.waiting.resolved = true;
     });
@@ -2787,6 +2795,20 @@ class AutomationRuntime {
       }
     }
     this.wake();
+  }
+
+  private captureActionResult(text: string, eventBoundary: number) {
+    const frame = this.frames[this.frames.length - 1];
+    const wait = frame?.waiting;
+    if (!wait?.advanceStep || !wait.repeatOnFail || wait.actionFailed !== null) return;
+
+    const resultPattern = /\[Success:\s*(\d+)\s*,\s*Roll:\s*(\d+)\s*\]/gi;
+    let match: RegExpExecArray | null;
+    while ((match = resultPattern.exec(text)) !== null) {
+      if ((match.index ?? 0) + match[0].length <= eventBoundary) continue;
+      wait.actionFailed = Number(match[2]) <= Number(match[1]);
+      return;
+    }
   }
 
   private patternMatchesCurrent(value: string, text: string, eventBoundary: number, context: string) {
@@ -2856,6 +2878,7 @@ class AutomationRuntime {
     kind: "busy" | "seconds" | "screen-text" | "raw-text",
     value: string,
     advanceStep: boolean,
+    repeatOnFail = false,
   ): AutomationRuntimeWait {
     let pattern: RegExp | null = null;
     if (kind === "screen-text" || kind === "raw-text") {
@@ -2863,17 +2886,17 @@ class AutomationRuntime {
         pattern = value.trim() ? new RegExp(value, "i") : null;
         if (!pattern) {
           this.onError("Automation text wait requires a pattern.");
-          return this.invalidWait(advanceStep);
+          return this.invalidWait(advanceStep, repeatOnFail);
         }
       } catch (error) {
         this.onError(`Automation text wait has an invalid regular expression: ${String(error)}`);
-        return this.invalidWait(advanceStep);
+        return this.invalidWait(advanceStep, repeatOnFail);
       }
     }
     const seconds = Number(value);
     if (kind === "seconds" && (!value.trim() || !Number.isFinite(seconds) || seconds < 0)) {
       this.onError("Automation seconds wait requires a nonnegative number.");
-      return this.invalidWait(advanceStep);
+      return this.invalidWait(advanceStep, repeatOnFail);
     }
     return {
       kind,
@@ -2885,11 +2908,13 @@ class AutomationRuntime {
         : null,
       resolved: false,
       advanceStep,
+      repeatOnFail,
+      actionFailed: null,
       pattern,
     };
   }
 
-  private invalidWait(advanceStep: boolean): AutomationRuntimeWait {
+  private invalidWait(advanceStep: boolean, repeatOnFail = false): AutomationRuntimeWait {
     return {
       kind: "invalid",
       value: "",
@@ -2897,6 +2922,8 @@ class AutomationRuntime {
       deadline: null,
       resolved: false,
       advanceStep,
+      repeatOnFail,
+      actionFailed: null,
       pattern: null,
     };
   }
@@ -2938,7 +2965,13 @@ class AutomationRuntime {
               if (!this.isWaitComplete(frame.waiting)) break;
           const wait = frame.waiting;
           frame.waiting = null;
-          if (wait.advanceStep) frame.stepIndex += 1;
+          if (wait.advanceStep) {
+            if (wait.repeatOnFail && wait.actionFailed === true) {
+              frame.waiting = this.createWait("seconds", "1.2", false);
+            } else {
+              frame.stepIndex += 1;
+            }
+          }
           this.publishStatus();
           continue;
         }
@@ -3007,7 +3040,7 @@ class AutomationRuntime {
             if (frame.waiting?.kind === "pending") {
               frame.stepIndex += 1;
             } else {
-              frame.waiting = this.createWait(waitKind, step.waitValue, true);
+              frame.waiting = this.createWait(waitKind, step.waitValue, true, step.repeatOnFail === true);
             }
             this.publishStatus();
           },
@@ -3018,7 +3051,13 @@ class AutomationRuntime {
           this.stopScriptFromRuntime();
           continue;
         }
-        if (status === "duplicate" && !frame.waiting) frame.stepIndex += 1;
+        if (status === "duplicate" && !frame.waiting) {
+          if (step.repeatOnFail) {
+            frame.waiting = this.createWait("seconds", "1.2", false);
+          } else {
+            frame.stepIndex += 1;
+          }
+        }
         this.publishStatus();
       }
     } finally {
@@ -3614,6 +3653,7 @@ function AutomationSettingsWindow() {
                 <div className="automation-settings-step-header">
                   <span>Step</span>
                   <span>action</span>
+                  <span>Repeat on<br />Fail</span>
                   <span>Go to next action after</span>
                 </div>
                 <div className="automation-settings-steps">
@@ -3642,6 +3682,16 @@ function AutomationSettingsWindow() {
                           placeholder={step.action.trim() ? "" : "Next action"}
                         />
                       )}
+                      <label className="automation-repeat-on-fail">
+                        <input
+                          type="checkbox"
+                          checked={step.repeatOnFail === true}
+                          disabled={step.waitKind === "loop"}
+                          aria-label={`Repeat action ${step.id} on fail`}
+                          title={`Repeat action ${step.id} on fail`}
+                          onChange={(event) => updateStep(index, { ...step, repeatOnFail: event.target.checked })}
+                        />
+                      </label>
                       <AutomationWaitEditor
                         step={step}
                         actionNumbers={selectedScript.steps
@@ -3918,6 +3968,7 @@ function AutomationSettingsWindow() {
                 <div className="automation-settings-step-header">
                   <span>Step</span>
                   <span>action</span>
+                  <span>Repeat on<br />Fail</span>
                   <span>Go to next action after</span>
                 </div>
                 <div className="automation-settings-steps">
@@ -3946,6 +3997,16 @@ function AutomationSettingsWindow() {
                           placeholder={step.action.trim() ? "" : "Next action"}
                         />
                       )}
+                      <label className="automation-repeat-on-fail">
+                        <input
+                          type="checkbox"
+                          checked={step.repeatOnFail === true}
+                          disabled={step.waitKind === "loop"}
+                          aria-label={`Repeat trigger action ${step.id} on fail`}
+                          title={`Repeat trigger action ${step.id} on fail`}
+                          onChange={(event) => updateTriggerStep(index, { ...step, repeatOnFail: event.target.checked })}
+                        />
+                      </label>
                       <AutomationWaitEditor
                         step={step}
                         actionNumbers={selectedTrigger.steps
