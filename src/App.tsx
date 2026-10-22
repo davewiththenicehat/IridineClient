@@ -297,7 +297,7 @@ function parseMapExits(payload: string): MapExit[] {
 
 function isCommunicationText(text: string) {
   const normalizedText = text.replace(/&(?:amp;)?quot;|&#0*34;|&#x0*22;/gi, "\"").trim();
-  return /^(?:<[^>\r\n]*\bOOC\s*>\s*[^:\r\n]+,\s*["“]|<[^>\r\n]*\bthinks aloud:|[^:\r\n]{1,80}\s+(?:says|asks|whispers|shouts|tells you),\s*["“]|you send the thought\b|you feel .+\bthink\b|a rumor is circulating around:)/i.test(normalizedText);
+  return /^(?:<[^>\r\n]*\bOOC\s*>\s*[^:\r\n]+,\s*["“]|<[^>\r\n]*\bthinks aloud:|you\s+(?:say|ask|tell|whisper|shout|yell)(?:\s+(?:to\s+)?[^,\r\n]+)?\s*,\s*["“]|[^:\r\n]{1,160}\s+(?:says|asks|whispers|shouts|yells|yell|tells)(?:\s+(?:to\s+)?you)?,\s*["“]|you send the thought\b|you feel .+\bthink\b|a rumor is circulating around:)/i.test(normalizedText);
 }
 
 function splitCommunicationText(text: string) {
@@ -310,6 +310,7 @@ function splitCommunicationText(text: string) {
       continue;
     }
 
+    const communicationCount = communications.length;
     const normalizedLine = line
       .replace(/<\/font>(\s*)<\/font>/gi, "</font>$1")
       .replace(/<\/pre>/gi, "<br />");
@@ -341,7 +342,7 @@ function splitCommunicationText(text: string) {
       const retained = retainNonCommunication(node);
       if (retained) transcript.appendChild(retained);
     }
-    transcriptLines.push(transcript.innerHTML);
+    transcriptLines.push(communications.length === communicationCount ? line : transcript.innerHTML);
   }
 
   return { transcriptText: transcriptLines.join(""), communications };
@@ -930,6 +931,7 @@ function ClientApp() {
   const [logSettings, setLogSettings] = useState<"screen" | "raw" | null>(null);
   const [rawTimestamps, setRawTimestamps] = useState(() => localStorage.getItem("iridine.rawTimestamps") === "true");
   const [displayTimestamps, setDisplayTimestamps] = useState(() => localStorage.getItem("iridine.displayTimestamps") === "true");
+  const [communicationsOnly, setCommunicationsOnly] = useState(() => localStorage.getItem("iridine.communicationsOnly") === "true");
   const [screenLogTimestamps, setScreenLogTimestamps] = useState(() => localStorage.getItem("iridine.screenLogTimestamps") === "true");
   const [rawFolder] = useState(() => localStorage.getItem("iridine.rawFolder") || defaultRawFolder);
   const [screenFolder] = useState(() => localStorage.getItem("iridine.screenFolder") || defaultScreenFolder);
@@ -959,6 +961,7 @@ function ClientApp() {
   const resizingLeftSidebar = useRef(false);
   const resizingCommunications = useRef<{ startY: number; startHeight: number } | null>(null);
   const momentumHideTimeoutRef = useRef<number | null>(null);
+  const communicationsOnlyRef = useRef(communicationsOnly);
 
   const textWindowRef = useRef<HTMLElement | null>(null);
   const transcriptAtBottomRef = useRef(true);
@@ -972,6 +975,7 @@ function ClientApp() {
   const automationRuntimeRef = useRef<AutomationRuntime | null>(null);
   inputModeRef.current = inputMode;
   connectionStatusRef.current = connectionStatus;
+  communicationsOnlyRef.current = communicationsOnly;
 
   function appendOutputLines(newLines: { kind: LineKind; text: string }[]) {
     if (newLines.length === 0) return;
@@ -1087,8 +1091,9 @@ function ClientApp() {
       ));
     }
     const splitOutput = splitCommunicationText(text);
-    if (splitOutput.transcriptText) {
-      appendOutputLines([{ kind: "game", text: splitOutput.transcriptText }]);
+    const transcriptText = communicationsOnlyRef.current ? splitOutput.transcriptText : text;
+    if (transcriptText) {
+      appendOutputLines([{ kind: "game", text: transcriptText }]);
     }
     if (splitOutput.communications.length) {
       setCommunicationLines((currentLines) => [...currentLines, ...splitOutput.communications].slice(-500));
@@ -1514,6 +1519,22 @@ function ClientApp() {
     localStorage.setItem("iridine.displayTimestamps", String(enabled));
   }
 
+  function saveCommunicationsOnly(enabled: boolean) {
+    communicationsOnlyRef.current = enabled;
+    setCommunicationsOnly(enabled);
+    localStorage.setItem("iridine.communicationsOnly", String(enabled));
+    if (enabled) {
+      setLines((currentLines) => currentLines.flatMap((line) => {
+        if (line.kind !== "game") return [line];
+        const splitOutput = splitCommunicationText(line.text);
+        if (splitOutput.communications.length === 0) return [line];
+        return splitOutput.transcriptText.trim()
+          ? [{ ...line, text: splitOutput.transcriptText }]
+          : [];
+      }));
+    }
+  }
+
   function saveScreenLogTimestamps(enabled: boolean) {
     setScreenLogTimestamps(enabled);
     localStorage.setItem("iridine.screenLogTimestamps", String(enabled));
@@ -1594,6 +1615,7 @@ function ClientApp() {
                     Clear output
                   </button>
                   <label className="dropdown-check"><input type="checkbox" checked={displayTimestamps} onChange={(event) => saveDisplayTimestamps(event.target.checked)} /> Display timestamps</label>
+                  <label className="dropdown-check"><input type="checkbox" checked={communicationsOnly} onChange={(event) => saveCommunicationsOnly(event.target.checked)} /> Show communications in COMMUNICATIONS display only.</label>
                 </div>
               )}
 
