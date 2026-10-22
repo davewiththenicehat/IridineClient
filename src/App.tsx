@@ -427,7 +427,7 @@ const OutputLineView = memo(function OutputLineView({
   displayTimestamps: boolean;
 }) {
   return (
-    <div className={`line line-${line.kind}`}>
+    <div className={`line line-${line.kind}`} data-output-line-id={line.id}>
       {displayTimestamps && <span className="line-timestamp">[{formatTimestamp(line.timestamp_ms)}] </span>}
       {line.kind === "game" ? renderGameText(line.text) : line.text}
     </div>
@@ -919,6 +919,7 @@ function ClientApp() {
   const textWindowRef = useRef<HTMLElement | null>(null);
   const transcriptAtBottomRef = useRef(true);
   const transcriptScrollTopRef = useRef(0);
+  const transcriptAnchorRef = useRef<{ id: number; top: number }[]>([]);
   const currentEventsRef = useRef<HTMLDivElement | null>(null);
   const communicationBottomRef = useRef<HTMLDivElement | null>(null);
   const autoConnectStartedRef = useRef(false);
@@ -930,6 +931,19 @@ function ClientApp() {
 
   function appendOutputLines(newLines: { kind: LineKind; text: string }[]) {
     if (newLines.length === 0) return;
+    const container = textWindowRef.current;
+    if (container && !transcriptAtBottomRef.current) {
+      const containerTop = container.getBoundingClientRect().top;
+      const containerBottom = container.getBoundingClientRect().bottom;
+      transcriptAnchorRef.current = Array.from(
+        container.querySelectorAll<HTMLElement>("[data-output-line-id]"),
+      ).flatMap((element) => {
+        const rect = element.getBoundingClientRect();
+        if (rect.bottom < containerTop || rect.top > containerBottom) return [];
+        const id = Number(element.dataset.outputLineId);
+        return Number.isFinite(id) ? [{ id, top: rect.top - containerTop }] : [];
+      });
+    }
     const timestamp_ms = Date.now();
     const entries = newLines.map((line) => ({
       ...line,
@@ -1139,9 +1153,23 @@ function ClientApp() {
     const container = textWindowRef.current;
     if (!container) return;
 
-    container.scrollTop = transcriptAtBottomRef.current
-      ? container.scrollHeight
-      : transcriptScrollTopRef.current;
+    if (transcriptAtBottomRef.current) {
+      container.scrollTop = container.scrollHeight;
+    } else {
+      const anchor = transcriptAnchorRef.current.find(({ id }) => (
+        container.querySelector<HTMLElement>(`[data-output-line-id="${id}"]`)
+      ));
+      if (anchor) {
+        const element = container.querySelector<HTMLElement>(`[data-output-line-id="${anchor.id}"]`);
+        if (element) {
+          const top = element.getBoundingClientRect().top - container.getBoundingClientRect().top;
+          container.scrollTop += top - anchor.top;
+        }
+      } else {
+        container.scrollTop = transcriptScrollTopRef.current;
+      }
+    }
+    transcriptAnchorRef.current = [];
     transcriptScrollTopRef.current = container.scrollTop;
   }, [lines]);
 
