@@ -295,11 +295,56 @@ function parseMapExits(payload: string): MapExit[] {
   return exits;
 }
 
-function findCommunicationLines(text: string) {
-  const document = new DOMParser().parseFromString(text, "text/html");
-  const normalizedLine = (document.body.textContent ?? text)
-    .replace(/&(?:amp;)?quot;|&#0*34;|&#x0*22;/gi, "\"");
-  return /thinks aloud:|you send the thought|you feel .+ think|,\s*["“]|a rumor is circulating around:/i.test(normalizedLine);
+function isCommunicationText(text: string) {
+  const normalizedText = text.replace(/&(?:amp;)?quot;|&#0*34;|&#x0*22;/gi, "\"").trim();
+  return /^(?:<[^>\r\n]*\bOOC\s*>\s*[^:\r\n]+,\s*["“]|<[^>\r\n]*\bthinks aloud:|[^:\r\n]{1,80}\s+(?:says|asks|whispers|shouts|tells you),\s*["“]|you send the thought\b|you feel .+\bthink\b|a rumor is circulating around:)/i.test(normalizedText);
+}
+
+function splitCommunicationText(text: string) {
+  const transcriptLines: string[] = [];
+  const communications: string[] = [];
+
+  for (const line of text.split(/(\r\n|\r|\n)/)) {
+    if (/^(?:\r\n|\r|\n)$/.test(line)) {
+      transcriptLines.push(line);
+      continue;
+    }
+
+    const normalizedLine = line
+      .replace(/<\/font>(\s*)<\/font>/gi, "</font>$1")
+      .replace(/<\/pre>/gi, "<br />");
+    const document = new DOMParser().parseFromString(normalizedLine, "text/html");
+    const transcript = document.createElement("div");
+
+    const serialize = (node: Node) => {
+      const wrapper = document.createElement("div");
+      wrapper.append(node.cloneNode(true));
+      return wrapper.innerHTML;
+    };
+
+    const retainNonCommunication = (node: Node): Node | null => {
+      if (isCommunicationText(node.textContent ?? "")) {
+        communications.push(serialize(node));
+        return null;
+      }
+      if (node.nodeType === Node.TEXT_NODE) return node.cloneNode();
+
+      const clone = node.cloneNode(false);
+      for (const child of Array.from(node.childNodes)) {
+        const retainedChild = retainNonCommunication(child);
+        if (retainedChild) clone.appendChild(retainedChild);
+      }
+      return clone;
+    };
+
+    for (const node of Array.from(document.body.childNodes)) {
+      const retained = retainNonCommunication(node);
+      if (retained) transcript.appendChild(retained);
+    }
+    transcriptLines.push(transcript.innerHTML);
+  }
+
+  return { transcriptText: transcriptLines.join(""), communications };
 }
 
 const gameColors: Record<string, string> = {
@@ -913,7 +958,6 @@ function ClientApp() {
   const resizingRightSidebar = useRef(false);
   const resizingLeftSidebar = useRef(false);
   const resizingCommunications = useRef<{ startY: number; startHeight: number } | null>(null);
-  const communicationLineBufferRef = useRef("");
   const momentumHideTimeoutRef = useRef<number | null>(null);
 
   const textWindowRef = useRef<HTMLElement | null>(null);
@@ -1042,13 +1086,12 @@ function ClientApp() {
         current,
       ));
     }
-    appendOutputLines([{ kind: "game", text }]);
-    const pendingText = communicationLineBufferRef.current + text;
-    const completeLines = pendingText.split(/\r\n|\n|\r/);
-    communicationLineBufferRef.current = completeLines.pop() ?? "";
-    const matchedLines = completeLines.filter(findCommunicationLines);
-    if (matchedLines.length) {
-      setCommunicationLines((currentLines) => [...currentLines, ...matchedLines].slice(-500));
+    const splitOutput = splitCommunicationText(text);
+    if (splitOutput.transcriptText) {
+      appendOutputLines([{ kind: "game", text: splitOutput.transcriptText }]);
+    }
+    if (splitOutput.communications.length) {
+      setCommunicationLines((currentLines) => [...currentLines, ...splitOutput.communications].slice(-500));
     }
   }
 
@@ -1547,7 +1590,7 @@ function ClientApp() {
 
               {openMenu === menu.key && menu.key === "view" && (
                 <div className="dropdown-menu">
-                  <button type="button" className="dropdown-action" onClick={() => { setLines([]); setCommunicationLines([]); communicationLineBufferRef.current = ""; setOpenMenu(null); }}>
+                  <button type="button" className="dropdown-action" onClick={() => { setLines([]); setCommunicationLines([]); setOpenMenu(null); }}>
                     Clear output
                   </button>
                   <label className="dropdown-check"><input type="checkbox" checked={displayTimestamps} onChange={(event) => saveDisplayTimestamps(event.target.checked)} /> Display timestamps</label>
