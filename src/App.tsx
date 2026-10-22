@@ -2503,6 +2503,7 @@ class AutomationRuntime {
   private readonly outputs: AutomationRuntimeOutput[] = [];
   private readonly outputBuffers: Record<"screen" | "raw", string> = { screen: "", raw: "" };
   private readonly commandQueue: AutomationCommandQueueItem[] = [];
+  private offensiveColor: string | null = null;
   private lastCommandAt = 0;
   private readonly recentCommands = new Map<string, number>();
   private sequence = 0;
@@ -2641,6 +2642,7 @@ class AutomationRuntime {
 
   observeCharacter(character: CharacterState | undefined) {
     if (!character) return;
+    this.offensiveColor = character.offensive_color?.toLowerCase() ?? null;
     for (const trigger of this.settings.triggers) {
       if (!trigger.enabled) continue;
       for (const condition of trigger.conditions) {
@@ -2775,7 +2777,7 @@ class AutomationRuntime {
     this.sequence += 1;
     this.outputs.push({ sequence: this.sequence, direction, text });
     if (this.outputs.length > 200) this.outputs.splice(0, this.outputs.length - 200);
-    if (direction === "screen") this.captureActionResult(recentText, eventBoundary);
+    if (direction === "raw") this.captureActionResult(recentText, eventBoundary);
     this.frames.forEach((frame) => {
       if (frame.waiting && this.isWaitComplete(frame.waiting)) frame.waiting.resolved = true;
     });
@@ -2806,6 +2808,26 @@ class AutomationRuntime {
     let match: RegExpExecArray | null;
     while ((match = resultPattern.exec(text)) !== null) {
       if ((match.index ?? 0) + match[0].length <= eventBoundary) continue;
+      const lineStart = Math.max(text.lastIndexOf("\n", match.index), text.lastIndexOf("\r", match.index)) + 1;
+      const linePrefix = text.slice(lineStart, match.index);
+      if (linePrefix.length === 0) {
+        wait.actionFailed = Number(match[2]) <= Number(match[1]);
+        return;
+      }
+      const fontTagPattern = /<\/?font\b[^>]*>/gi;
+      const fontColors: (string | null)[] = [];
+      let fontTag: RegExpExecArray | null;
+      while ((fontTag = fontTagPattern.exec(linePrefix)) !== null) {
+        if (/^<\/font\b/i.test(fontTag[0])) {
+          fontColors.pop();
+          continue;
+        }
+        const colorAttribute = /\bcolor\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(fontTag[0]);
+        const inheritedColor = fontColors[fontColors.length - 1] ?? null;
+        fontColors.push((colorAttribute?.[1] ?? colorAttribute?.[2] ?? colorAttribute?.[3] ?? inheritedColor)?.toLowerCase() ?? null);
+      }
+      const resultColor = fontColors[fontColors.length - 1] ?? null;
+      if (!this.offensiveColor || resultColor !== this.offensiveColor) continue;
       wait.actionFailed = Number(match[2]) <= Number(match[1]);
       return;
     }

@@ -71,9 +71,12 @@ patterns, or looping a selected range of action numbers a specified number of
 additional times. Scripts restart at their first action when they reach the
 end. The same action and loop controls are available in trigger action lists.
 Each script and trigger action can optionally repeat on failure (unchecked by
-default). When enabled, an action repeats if its `[Success: #, Roll: #]` result
-has a roll equal to or lower than its success value; a higher roll advances to
-the next step.
+default). When enabled, repeat detection reads raw server output: an uncolored
+success/roll result at the start of a line is treated as the player's
+non-combat action, while a colored result counts only when its font color
+matches the active character's saved offensive color. The action repeats if
+its roll is equal to or lower than its success value; a higher roll advances
+to the next step.
 Scripts can be created, renamed, and assigned triggers; individual scripts and
 triggers can be imported from and exported to JSON. The default folders are
 `Documents/Iridine Client/Automation/Scripts` and
@@ -135,10 +138,14 @@ result that begins with `You`, saves it by character in
 `offensive-colors.json`, and restores it to that character's parser state when
 identified. A later colored success result that begins with `You` updates the
 saved color for that character, so changes to the game's offensive color are
-picked up during play. It uses the current color to distinguish that
-character's attacks from differently colored defensive responses. Non-combat
-skill actions are detected from untagged `[Success:` results. Dual Axes command aliases and distinctive
-output phrases are classified using the
+picked up during play. A result using the saved offensive color is classified
+as that character's attack even when its message does not begin with `You`;
+differently colored defensive responses are classified separately. "Defensive"
+action records describe enemy attacks made against the player, as seen in the
+player's output; they are not actions initiated by the player. Non-combat
+skill actions are detected from untagged `[Success:` results at the beginning
+of a raw output line. Dual Axes command aliases and distinctive output phrases
+are classified using the
 [Dual Axes wiki](https://tec-wiki.com/dual-axes/); other actions remain
 unclassified rather than guessed.
 Room data is not collected yet; when added, its history will use `rooms.jsonl`.

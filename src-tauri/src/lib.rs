@@ -1187,7 +1187,7 @@ fn begin_action_command(
         set_action_momentum(&mut record, parser.dual_axes_momentum);
         parser.action_updates.push(record.clone());
         parser.active_action = Some(record);
-    } else if parser.active_action.is_none() {
+    } else {
         parser.pending_command = Some(pending);
     }
     Ok(())
@@ -1245,32 +1245,6 @@ fn html_color_at_success(line: &str) -> Option<String> {
     (!color.is_empty()).then(|| color.to_ascii_lowercase())
 }
 
-fn is_defensive_action_text(action_text: &str) -> bool {
-    let lower = action_text.to_ascii_lowercase();
-    [
-        "you duck",
-        "you parry",
-        "you block",
-        "you dodge",
-        "you evade",
-        "you avoid",
-        "you deflect",
-        "you sidestep",
-        "you twist",
-        "you step",
-        "you stumble",
-        "you reel",
-        "you brace",
-        "you catch",
-        "your shield",
-        "your armor",
-        "passes over your head",
-        "passes wide of you",
-    ]
-    .iter()
-    .any(|pattern| lower.contains(pattern))
-}
-
 fn action_result_kind(
     parser: &mut ParserState,
     source_line: &str,
@@ -1304,21 +1278,15 @@ fn action_result_kind(
                 .and_then(|character| character.offensive_color.as_ref())
                 .or_else(|| parser.offensive_colors.get(name))
         });
-        if known_color.is_some_and(|known_color| known_color == &color) && starts_with_you {
+        if known_color.is_some_and(|known_color| known_color == &color) {
             return Some("combat.offense");
         }
-        if known_color.is_some_and(|offensive_color| offensive_color != &color)
-            && !starts_with_you
-            && is_defensive_action_text(action_text)
-        {
+        if known_color.is_some_and(|offensive_color| offensive_color != &color) {
             return Some("combat.defense");
         }
         return None;
     }
-    source_line
-        .trim_start()
-        .starts_with("[Success:")
-        .then_some("noncombat")
+    source_line.starts_with("[Success:").then_some("noncombat")
 }
 
 fn parse_damage_outcomes(line: &str) -> Vec<DamageOutcome> {
@@ -1525,59 +1493,92 @@ fn ensure_action_for_result(
     let Some(result_kind) = action_result_kind(parser, source_line, line) else {
         return None;
     };
-    let classified = (result_kind == "combat.offense")
-        .then(|| {
-            classify_action_output(line)
-                .or_else(|| {
-                    parser
-                        .active_action
-                        .as_ref()
-                        .and_then(|action| dual_axes_action(&action.command))
-                })
-                .or_else(|| {
-                    parser
-                        .pending_command
-                        .as_ref()
-                        .and_then(|pending| dual_axes_action(&pending.command))
-                })
-        })
-        .flatten();
-    if let Some(action) = parser.active_action.as_mut() {
-        if result_kind == "combat.defense" {
-            action.action_name = "Defensive Action".to_string();
-            action.action_type = "combat.defense".to_string();
-        } else if let Some((action_name, action_type)) = classified {
-            action.action_name = action_name.to_string();
-            action.action_type = action_type.to_string();
-        } else if result_kind == "combat.offense" && action.action_type == "action.unclassified" {
-            action.action_name = "Combat Action".to_string();
-            action.action_type = "combat.unclassified".to_string();
+    if result_kind == "noncombat" {
+        if let Some(pending) = parser.pending_command.clone().filter(|pending| {
+            timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
+                && !is_non_action_command(&pending.command)
+        }) {
+            let mut action =
+                make_action_record(pending, "Non-combat Action", "noncombat.unclassified");
+            update_action_outcome(
+                &mut action,
+                line,
+                true,
+                parser.preceding_red_stun_target.as_deref(),
+            );
+            action.status = "result_received".to_string();
+            parser.action_updates.push(action);
         }
-        parser.action_updates.push(action.clone());
         return Some(result_kind);
     }
-    let pending = parser.pending_command.clone().or_else(|| {
-        (result_kind == "combat.defense").then(|| PendingCommand {
+    if result_kind == "combat.defense" {
+        let pending = PendingCommand {
             command_id: next_command_id(timestamp_ms),
-            command: "defense".to_string(),
+            command: parser
+                .pending_command
+                .as_ref()
+                .map(|pending| pending.command.clone())
+                .unwrap_or_else(|| "defense".to_string()),
             character: parser.active_character.clone(),
             sent_at_ms: timestamp_ms,
             state_before: action_state_snapshot(parser),
+        };
+        let mut action = make_action_record(pending, "Defensive Action", "combat.defense");
+        set_action_momentum(&mut action, parser.dual_axes_momentum);
+        update_action_outcome(
+            &mut action,
+            line,
+            true,
+            parser.preceding_red_stun_target.as_deref(),
+        );
+        action.status = "completed".to_string();
+        parser.action_updates.push(action);
+        return Some(result_kind);
+    }
+    let classified = (result_kind == "combat.offense")
+        .then(|| {
+            classify_action_output(line).or_else(|| {
+                parser
+                    .pending_command
+                    .as_ref()
+                    .and_then(|pending| dual_axes_action(&pending.command))
+            })
         })
-    });
-    if let Some(pending) = pending {
-        if timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
+        .flatten();
+    let pending = parser.pending_command.clone().filter(|pending| {
+        timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
             && !is_non_action_command(&pending.command)
+    });
+    if let Some(action) = parser.active_action.as_mut() {
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.command_id == action.command_id)
         {
-            let (name, kind) = if result_kind == "combat.defense" {
-                ("Defensive Action", "combat.defense")
-            } else if result_kind == "combat.offense" {
-                classified.unwrap_or(("Combat Action", "combat.unclassified"))
-            } else {
-                classified.unwrap_or_else(|| ("Unclassified Action", "action.unclassified"))
-            };
-            let mut action = make_action_record(pending, name, kind);
-            set_action_momentum(&mut action, parser.dual_axes_momentum);
+            if let Some((action_name, action_type)) = classified {
+                action.action_name = action_name.to_string();
+                action.action_type = action_type.to_string();
+            } else if action.action_type == "action.unclassified" {
+                action.action_name = "Combat Action".to_string();
+                action.action_type = "combat.unclassified".to_string();
+            }
+            parser.action_updates.push(action.clone());
+            return Some(result_kind);
+        }
+    }
+    if let Some(pending) = pending {
+        let (name, kind) = classified.unwrap_or(("Combat Action", "combat.unclassified"));
+        let mut action = make_action_record(pending, name, kind);
+        set_action_momentum(&mut action, parser.dual_axes_momentum);
+        if parser.active_action.is_some() {
+            update_action_outcome(
+                &mut action,
+                line,
+                true,
+                parser.preceding_red_stun_target.as_deref(),
+            );
+            action.status = "result_received".to_string();
+            parser.action_updates.push(action);
+        } else {
             action.status = "result_received".to_string();
             parser.active_action = Some(action.clone());
             parser.action_updates.push(action);
@@ -2202,7 +2203,13 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
         None
     };
     update_dual_axes_momentum(parser, &line);
-    update_active_action_line(parser, &line, action_result.is_some());
+    let updates_active_action = action_result == Some("combat.offense")
+        && parser
+            .active_action
+            .as_ref()
+            .zip(parser.pending_command.as_ref())
+            .is_some_and(|(action, pending)| action.command_id == pending.command_id);
+    update_active_action_line(parser, &line, updates_active_action);
 
     if let Some(load) = lower
         .strip_prefix("load:")
@@ -5149,6 +5156,14 @@ mod tests {
             assert_eq!(
                 action_result_kind(
                     &mut parser,
+                    "<font color=\"#228B22\">[Success: 5, Roll: 60] Stepping inside a target's guard, you strike.</font>",
+                    "[Success: 5, Roll: 60] Stepping inside a target's guard, you strike."
+                ),
+                Some("combat.offense")
+            );
+            assert_eq!(
+                action_result_kind(
+                    &mut parser,
                     "<font color=\"#ff4500\">[Success: 5, Roll: 60] You attack.</font>",
                     "[Success: 5, Roll: 60] You attack."
                 ),
@@ -5297,7 +5312,10 @@ mod tests {
                 &mut parser,
                 "<font color=\"#FFD700\">[Success: 72, Roll: 43] The rat strikes at you.</font>\r",
             );
-            assert!(parser.action_updates.is_empty());
+            assert_eq!(
+                parser.action_updates.last().unwrap().action_type,
+                "combat.defense"
+            );
             assert!(parser.active_action.is_none());
         }
 
@@ -5310,10 +5328,68 @@ mod tests {
             let mut parser = noncombat_parser.lock().unwrap();
             process_input_chunk(&mut parser, "[Success: 67, Roll: 31] You prepare a stew.\r");
             let action = parser.action_updates.last().unwrap();
-            assert_eq!(action.action_type, "action.unclassified");
+            assert_eq!(action.action_type, "noncombat.unclassified");
+            assert_eq!(action.action_name, "Non-combat Action");
             assert_eq!(action.outcome.success, Some(67));
             assert_eq!(action.outcome.roll, Some(31));
             assert_eq!(action.outcome.hit, None);
+        }
+
+        let parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some("Launrentinus Aelius".to_string()),
+            offensive_colors: BTreeMap::from([(
+                "Launrentinus Aelius".to_string(),
+                "#00cd20".to_string(),
+            )]),
+            ..ParserState::default()
+        }));
+        begin_action_command(&parser, "command_shot", "st").unwrap();
+        {
+            let mut parser = parser.lock().unwrap();
+            process_input_chunk(&mut parser, "You will be busy for one more second.\r");
+            process_input_chunk(
+                &mut parser,
+                "<font color=\"#FFD700\">[Success: 95, Roll: 65] A mottled wiry rat misses you with its claws.</font>\r",
+            );
+            let defense = parser
+                .action_updates
+                .iter()
+                .find(|action| action.action_type == "combat.defense")
+                .unwrap()
+                .clone();
+            assert_eq!(defense.outcome.success, Some(95));
+            assert!(parser.active_action.as_ref().unwrap().command_id == "command_shot");
+
+            process_input_chunk(
+                &mut parser,
+                "<font color=\"#00CD20\">[Success: 5, Roll: 19] Stepping inside a hound's guard, you fire an arrow.</font>\r",
+            );
+            let shot = parser.active_action.as_ref().unwrap();
+            assert_eq!(shot.command_id, "command_shot");
+            assert_eq!(shot.action_type, "combat.unclassified");
+            assert_eq!(shot.outcome.success, Some(5));
+            assert!(
+                shot.outcome
+                    .attack
+                    .as_deref()
+                    .unwrap()
+                    .contains("fire an arrow")
+            );
+            let defense_after = parser
+                .action_updates
+                .iter()
+                .find(|action| action.id == defense.id)
+                .unwrap();
+            assert_eq!(defense_after.action_type, "combat.defense");
+            assert_eq!(defense_after.outcome.success, Some(95));
+            assert!(
+                !defense_after
+                    .outcome
+                    .attack
+                    .as_deref()
+                    .unwrap()
+                    .contains("fire an arrow")
+            );
         }
     }
 
