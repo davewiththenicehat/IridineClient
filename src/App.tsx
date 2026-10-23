@@ -36,6 +36,12 @@ type ServerOutput = {
   input_mode: InputMode | null;
 };
 
+type ClientCommandRequest = {
+  command: string;
+  source: string;
+  reason: string;
+};
+
 type RawStreamEvent = {
   direction: "Receive" | "Send";
   text: string;
@@ -1046,12 +1052,11 @@ function ClientApp() {
     (character) => character.name === parserSnapshot.active_character,
   ) ?? parserSnapshot?.characters[0];
 
-  async function sendGameCommand(commandToSend: string, source: string, reason: string): Promise<boolean> {
+  async function sendQueuedGameCommand(commandToSend: string, source: string, reason: string): Promise<boolean> {
     if (source === "automation" && (!connectionStatusRef.current?.connected || inputModeRef.current !== "command")) {
       appendOutputLines([{ kind: "error", text: "Automation stopped because the game is not ready for commands." }]);
       return false;
     }
-    automationRuntimeRef.current?.recordCommandSent(commandToSend);
     if (source === "automation") {
       appendOutputLines([{ kind: "command", text: `> ${commandToSend}` }]);
     }
@@ -1082,6 +1087,15 @@ function ClientApp() {
     }
   }
 
+  async function sendGameCommand(commandToSend: string, source: string, reason: string): Promise<boolean> {
+    const runtime = automationRuntimeRef.current;
+    if (!runtime) {
+      appendOutputLines([{ kind: "error", text: "Could not queue the game command because the command queue is unavailable." }]);
+      return false;
+    }
+    return (await runtime.submitQueuedCommand(commandToSend, source, reason)) === "sent";
+  }
+
   function appendGameOutput(text: string) {
     const momentumUpdates = getMomentumUpdates(text);
     if (momentumUpdates.length > 0) {
@@ -1103,7 +1117,7 @@ function ClientApp() {
   if (!automationRuntimeRef.current) {
     automationRuntimeRef.current = new AutomationRuntime(
       automationSettings,
-      sendGameCommand,
+      sendQueuedGameCommand,
       setAutomationStatus,
       setAutomationSettings,
       (message) => appendOutputLines([{ kind: "error", text: message }]),
@@ -1251,6 +1265,11 @@ function ClientApp() {
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let active = true;
+    let gameOutputListenerReady = false;
+    let clientCommandListenerReady = false;
+    const markListenersReady = () => {
+      if (gameOutputListenerReady && clientCommandListenerReady) setListenerReady(true);
+    };
 
     listen<ServerOutput>("game-output", (event) => {
       const payload = event.payload;
@@ -1276,13 +1295,39 @@ function ClientApp() {
       }
 
       unlisten = cleanup;
-      setListenerReady(true);
+      gameOutputListenerReady = true;
+      markListenersReady();
     });
     const unlistenRaw = listen<RawStreamEvent>("raw-stream", (event) => {
       setRawStream((current) => [...current, event.payload].slice(-MAX_RAW_STREAM_EVENTS));
       if (event.payload.direction === "Receive") {
         automationRuntimeRef.current?.observeRawText(event.payload.text);
       }
+    });
+    const unlistenClientCommand = listen<ClientCommandRequest>("client-command-request", (event) => {
+      const request = event.payload;
+      const runtime = automationRuntimeRef.current;
+      if (!runtime) {
+        appendOutputLines([{ kind: "error", text: `Could not queue automatic command: ${request.command}` }]);
+        return;
+      }
+      void runtime.submitQueuedCommand(
+        request.command,
+        request.source,
+        request.reason,
+      );
+    }).then((cleanup) => {
+      if (!active) {
+        cleanup();
+        return () => {};
+      }
+      clientCommandListenerReady = true;
+      markListenersReady();
+      return cleanup;
+    }).catch((error) => {
+      console.error("Could not subscribe to automatic game commands:", error);
+      appendOutputLines([{ kind: "error", text: `Could not receive automatic game commands: ${String(error)}` }]);
+      return () => {};
     });
     const unlistenAudit = listen<AuditEvent>("audit-event", (event) => {
       setAuditEvents((current) => {
@@ -1302,6 +1347,7 @@ function ClientApp() {
       active = false;
       unlisten?.();
       unlistenRaw.then((cleanup) => cleanup());
+      unlistenClientCommand.then((cleanup) => cleanup());
       unlistenAudit.then((cleanup) => cleanup());
       unlistenActionError.then((cleanup) => cleanup());
       unlistenAuditError.then((cleanup) => cleanup());
@@ -1457,7 +1503,9 @@ function ClientApp() {
     } else if (inputMode === "command" && runtime?.hasActiveAutomation()) {
       await runtime.submitPlayerCommand(trimmed);
     } else {
-      await sendGameCommand(trimmed, "user", "Command bar submission");
+      await (inputMode === "command"
+        ? sendGameCommand(trimmed, "user", "Command bar submission")
+        : sendQueuedGameCommand(trimmed, "user", "Command bar submission"));
     }
   }
 
@@ -2576,12 +2624,11 @@ type AutomationRuntimeOutput = {
   direction: "screen" | "raw";
   text: string;
 };
-type AutomationCommandStatus = "sent" | "duplicate" | "stale" | "failed";
+type AutomationCommandStatus = "sent" | "stale" | "failed" | "dropped";
 type AutomationCommandQueueItem = {
   command: string;
   source: string;
   reason: string;
-  priority: boolean;
   isValid?: () => boolean;
   onSent?: () => void;
   resolve: (status: AutomationCommandStatus) => void;
@@ -2598,7 +2645,6 @@ class AutomationRuntime {
   private readonly commandQueue: AutomationCommandQueueItem[] = [];
   private offensiveColor: string | null = null;
   private lastCommandAt = 0;
-  private readonly recentCommands = new Map<string, number>();
   private sequence = 0;
   private pumping = false;
   private pumpingQueue = false;
@@ -2676,21 +2722,15 @@ class AutomationRuntime {
   }
 
   submitPlayerCommand(command: string) {
-    return this.enqueueCommand(command, "user", "Command bar submission", true);
+    return this.enqueueCommand(command, "user", "Command bar submission");
   }
 
   submitMovementCommand(command: string, reason: string) {
-    return this.enqueueCommand(command, "app", reason, true);
+    return this.enqueueCommand(command, "app", reason);
   }
 
-  recordCommandSent(command: string) {
-    const now = Date.now();
-    const normalized = command.trim().toLowerCase().replace(/\s+/g, " ");
-    this.recentCommands.forEach((timestamp, key) => {
-      if (now - timestamp >= 1000) this.recentCommands.delete(key);
-    });
-    this.lastCommandAt = now;
-    this.recentCommands.set(normalized, now);
+  submitQueuedCommand(command: string, source: string, reason: string) {
+    return this.enqueueCommand(command, source, reason);
   }
 
   insertCommand(command: string, waitKind: "busy" | "seconds", waitValue: string) {
@@ -2710,7 +2750,7 @@ class AutomationRuntime {
     };
     frame.waiting = insertWait;
     this.publishStatus();
-    const sent = this.enqueueCommand(command, "user", "Inserted command in automation", true, undefined, () => {
+    const sent = this.enqueueCommand(command, "user", "Inserted command in automation", undefined, () => {
       if (!this.frames.includes(frame)) return;
       frame.waiting = this.createWait(waitKind, waitValue, false);
       this.publishStatus();
@@ -2800,30 +2840,12 @@ class AutomationRuntime {
     command: string,
     source: string,
     reason: string,
-    priority: boolean,
     isValid?: () => boolean,
     onSent?: () => void,
   ): Promise<AutomationCommandStatus> {
-    const normalized = command.trim().toLowerCase().replace(/\s+/g, " ");
-    const now = Date.now();
-    this.recentCommands.forEach((timestamp, key) => {
-      if (now - timestamp >= 1000) this.recentCommands.delete(key);
-    });
-    const recent = this.recentCommands.get(normalized);
-    if ((recent !== undefined && now - recent < 1000)
-      || this.commandQueue.some((item) => item.command.trim().toLowerCase().replace(/\s+/g, " ") === normalized
-        && (!item.isValid || item.isValid()))) {
-      return Promise.resolve("duplicate");
-    }
     return new Promise((resolve) => {
-      const item: AutomationCommandQueueItem = { command, source, reason, priority, isValid, onSent, resolve };
-      if (priority) {
-        const firstAutomationCommand = this.commandQueue.findIndex((queued) => !queued.priority);
-        if (firstAutomationCommand === -1) this.commandQueue.push(item);
-        else this.commandQueue.splice(firstAutomationCommand, 0, item);
-      } else {
-        this.commandQueue.push(item);
-      }
+      this.commandQueue.splice(0).forEach((queued) => queued.resolve("dropped"));
+      this.commandQueue.push({ command, source, reason, isValid, onSent, resolve });
       void this.processCommandQueue();
     });
   }
@@ -2833,7 +2855,7 @@ class AutomationRuntime {
     this.pumpingQueue = true;
     try {
       while (this.commandQueue.length && !this.disposed) {
-        const delay = Math.max(0, 1200 - (Date.now() - this.lastCommandAt));
+        const delay = Math.max(0, 1000 - (Date.now() - this.lastCommandAt));
         if (delay > 0) await new Promise<void>((resolve) => window.setTimeout(resolve, delay));
         const item = this.commandQueue.shift();
         if (!item) continue;
@@ -2841,15 +2863,8 @@ class AutomationRuntime {
           item.resolve("stale");
           continue;
         }
-        const normalized = item.command.trim().toLowerCase().replace(/\s+/g, " ");
         const now = Date.now();
-        const lastSameCommand = this.recentCommands.get(normalized);
-        if (lastSameCommand !== undefined && now - lastSameCommand < 1000) {
-          item.resolve("duplicate");
-          continue;
-        }
         this.lastCommandAt = now;
-        this.recentCommands.set(normalized, now);
         item.onSent?.();
         const success = await this.sendCommand(item.command, item.source, item.reason);
         item.resolve(success ? "sent" : "failed");
@@ -3082,7 +3097,7 @@ class AutomationRuntime {
           frame.waiting = null;
           if (wait.advanceStep) {
             if (wait.repeatOnFail && wait.actionFailed === true) {
-              frame.waiting = this.createWait("seconds", "1.2", false);
+              frame.waiting = this.createWait("seconds", "1", false);
             } else {
               frame.stepIndex += 1;
             }
@@ -3148,7 +3163,6 @@ class AutomationRuntime {
           step.action.trim(),
           "automation",
           `${frame.kind} "${this.nameForFrame(frame)}" step ${step.id}`,
-          false,
           () => this.frames[this.frames.length - 1] === frame && frame.waiting === null,
           () => {
             frame.sending = false;
@@ -3166,9 +3180,9 @@ class AutomationRuntime {
           this.stopScriptFromRuntime();
           continue;
         }
-        if (status === "duplicate" && !frame.waiting) {
+        if (status === "dropped" && !frame.waiting) {
           if (step.repeatOnFail) {
-            frame.waiting = this.createWait("seconds", "1.2", false);
+            frame.waiting = this.createWait("seconds", "1", false);
           } else {
             frame.stepIndex += 1;
           }

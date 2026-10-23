@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -21,7 +21,6 @@ const GAME_HOST: &str = "game.eternalcitygame.com";
 const GAME_PORT: u16 = 6730;
 const SKOTOS_HANDSHAKE: &str = "SKOTOS Zealous 0.7.12.2";
 const CHATGPT_BRIDGE_PORT: u16 = 34685;
-const LOGIN_COMMAND_MIN_INTERVAL: Duration = Duration::from_millis(1200);
 
 struct ClientState {
     stream: Arc<Mutex<Option<TcpStream>>>,
@@ -3355,6 +3354,29 @@ fn record_command_send(
     Ok(command_id)
 }
 
+fn request_queued_game_command(app: &AppHandle, command: &str, reason: &str) {
+    if let Err(error) = app.emit(
+        "client-command-request",
+        serde_json::json!({
+            "command": command,
+            "source": "app",
+            "reason": reason
+        }),
+    ) {
+        let message = format!("Could not queue automatic {} command: {}", command, error);
+        eprintln!("{}", message);
+        audit_event(
+            app,
+            "command.failed",
+            "app",
+            reason,
+            None,
+            serde_json::json!({ "command": command, "error": message }),
+        );
+        emit_output(app, format!("\n{}\n", message), Some("command".to_string()));
+    }
+}
+
 fn log_screen(text: &str) {
     let settings = logging_settings()
         .lock()
@@ -3511,7 +3533,6 @@ fn start_reader_thread(
         let mut buffer = [0_u8; 4096];
         let mut stats_requested = false;
         let mut skills_requested = false;
-        let mut stats_sent_at: Option<Instant> = None;
         let mut login_success_count = 0;
         let mut login_detection_buffer = String::new();
 
@@ -3549,35 +3570,11 @@ fn start_reader_thread(
 
                     if stats_capture_completed && stats_requested && !skills_requested {
                         skills_requested = true;
-                        if let Some(stats_sent_at) = stats_sent_at {
-                            let delay =
-                                LOGIN_COMMAND_MIN_INTERVAL.saturating_sub(stats_sent_at.elapsed());
-                            if !delay.is_zero() {
-                                thread::sleep(delay);
-                            }
-                        }
-                        if connection_generation.load(Ordering::SeqCst) != generation {
-                            break;
-                        }
-                        set_parser_capture(&app, &parser, "skills");
-                        if let Err(error) = record_command_send(
+                        request_queued_game_command(
                             &app,
-                            &mut reader_stream,
-                            "skills\n",
                             "skills",
-                            "app",
                             "Load character skills after login",
-                        ) {
-                            set_parser_capture(&app, &parser, "");
-                            emit_output(
-                                &app,
-                                format!(
-                                    "\nCould not automatically request character skills: {}\n",
-                                    error
-                                ),
-                                Some("command".to_string()),
-                            );
-                        }
+                        );
                     }
 
                     if text.contains("Login:") {
@@ -3631,27 +3628,11 @@ fn start_reader_thread(
                             if connection_generation.load(Ordering::SeqCst) != generation {
                                 break;
                             }
-                            set_parser_capture(&app, &parser, "stats");
-                            let stats_send_result = record_command_send(
+                            request_queued_game_command(
                                 &app,
-                                &mut reader_stream,
-                                "stats\n",
                                 "stats",
-                                "app",
                                 "Load character state after login",
                             );
-                            stats_sent_at = Some(Instant::now());
-                            if let Err(error) = stats_send_result {
-                                set_parser_capture(&app, &parser, "");
-                                emit_output(
-                                    &app,
-                                    format!(
-                                        "\nCould not automatically request character stats: {}\n",
-                                        error
-                                    ),
-                                    Some("command".to_string()),
-                                );
-                            }
                         }
                     }
                 }

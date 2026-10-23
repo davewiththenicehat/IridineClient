@@ -92,22 +92,23 @@ trigger conditions fire when they transition from unmet to met; screen and raw
 text conditions match their configured patterns. Trigger actions can resume,
 switch, or stop the paused script when complete.
 
-While automation is active, player and automation commands share a paced
-queue: commands are sent at least 1.2 seconds apart, duplicate commands within
-one second are coalesced, and player commands are prioritized ahead of pending
-automation actions. To insert a command into the currently active automation,
-use `/i command` (resume after the standard busy message) or `/insert command #5`
-(resume after five seconds). `/i` and `/insert` are equivalent. Both sidebars
-can be collapsed to give the main output more room and expanded again with
-their arrow controls.
+All game commands, including player, navigation, automation, and automatic
+`stats`/`skills` requests, share a paced queue: commands are sent at least one
+second apart. The queue holds only one pending command; a newer command
+replaces the pending command while the client waits for the one-second interval.
+To insert a command into the currently active automation, use `/i command`
+(resume after the standard busy message) or `/insert command #5` (resume after
+five seconds). `/i` and `/insert` are equivalent. Both sidebars can be
+collapsed to give the main output more room and expanded again with their arrow
+controls.
 
 After entering the world from the lobby, the client automatically requests
 `stats` on the second centered `*** Login successful` banner. It waits one
 second after that banner because the game may reject `stats` while the
 world-entry transition is still completing. After the stats response
-completes, it automatically requests `skills`, ensuring at least 1.2 seconds
-have elapsed since sending `stats` to respect the server's command rate limit.
-Both responses are captured by the parser like manually issued commands.
+completes, it automatically queues `skills`. The shared queue ensures at least
+one second between these and all other game commands. Both responses are
+captured by the parser like manually issued commands.
 Numeric ranks are parsed from the skills table and shown in Character State.
 Action history records the rank for the specific action in `skillRanks`, rather
 than copying the character's full skill table.
