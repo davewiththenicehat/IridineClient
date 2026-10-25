@@ -937,6 +937,7 @@ function ClientApp() {
   const defaultRawFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Raw";
   const defaultScreenFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Screen";
   const [momentum, setMomentum] = useState(0);
+  const menuBarRef = useRef<HTMLDivElement | null>(null);
   const [momentumStatusVisible, setMomentumStatusVisible] = useState(false);
   const [lines, setLines] = useState<OutputLine[]>([
     { id: 1, timestamp_ms: Date.now(), kind: "system", text: "Iridine client started." },
@@ -1017,6 +1018,17 @@ function ClientApp() {
   inputModeRef.current = inputMode;
   connectionStatusRef.current = connectionStatus;
   communicationsOnlyRef.current = communicationsOnly;
+
+  useEffect(() => {
+    if (openMenu === null) return;
+    function closeMenuOnOutsidePointerDown(event: globalThis.PointerEvent) {
+      if (event.target instanceof Node && !menuBarRef.current?.contains(event.target)) {
+        setOpenMenu(null);
+      }
+    }
+    document.addEventListener("pointerdown", closeMenuOnOutsidePointerDown);
+    return () => document.removeEventListener("pointerdown", closeMenuOnOutsidePointerDown);
+  }, [openMenu]);
 
   function appendOutputLines(newLines: { kind: LineKind; text: string }[]) {
     if (newLines.length === 0) return;
@@ -1659,7 +1671,7 @@ function ClientApp() {
       }}
     >
       <header className="top-bar">
-        <div className="menu-bar">
+        <div className="menu-bar" ref={menuBarRef}>
           {[
             { label: "Connection", key: "connection" },
             { label: "View", key: "view" },
