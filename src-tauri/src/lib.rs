@@ -211,7 +211,7 @@ struct ParserState {
     action_updates: Vec<ActionRecord>,
     offensive_colors: BTreeMap<String, String>,
     dual_axes_momentum: Option<u8>,
-    preceding_red_stun_target: Option<String>,
+    preceding_red_stun_message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1405,35 +1405,22 @@ fn html_font_color(line: &str) -> Option<String> {
     (!color.is_empty()).then(|| color.to_ascii_lowercase())
 }
 
-fn normalize_combatant_name(name: &str) -> String {
-    let name = name.trim().trim_matches(['.', '!', '?', ',']).trim();
-    let lower = name.to_ascii_lowercase();
-    for article in ["the ", "a ", "an "] {
-        if lower.starts_with(article) {
-            return name[article.len()..].trim().to_ascii_lowercase();
-        }
-    }
-    lower
-}
-
-fn red_stun_target(source_line: &str, line: &str) -> Option<String> {
-    if !matches!(html_font_color(source_line)?.as_str(), "red" | "#ff0000") {
+fn red_stun_message(source_line: &str, line: &str) -> Option<String> {
+    if html_font_color(source_line)?.as_str() != "#e12000" {
         return None;
     }
     let lower = line.to_ascii_lowercase();
-    let marker = [" has been stunned", " is now stunned", " is stunned"]
-        .into_iter()
-        .filter_map(|marker| lower.find(marker).map(|index| (index, marker)))
-        .min_by_key(|(index, _)| *index)?;
-    let name = line[..marker.0].trim();
-    (!name.is_empty()).then(|| name.to_string())
+    let has_stun_phrase = [" has been stunned!", " is now stunned!", " is stunned!"]
+        .iter()
+        .any(|phrase| lower.contains(phrase));
+    has_stun_phrase.then(|| line.trim().to_string())
 }
 
 fn update_action_outcome(
     action: &mut ActionRecord,
     line: &str,
     is_result_line: bool,
-    preceding_red_stun_target: Option<&str>,
+    preceding_red_stun_message: Option<&str>,
 ) {
     if line.contains("[Success:") && !is_result_line {
         return;
@@ -1470,11 +1457,13 @@ fn update_action_outcome(
         action.outcome.caused_stun = action.action_type != "combat.defense"
             && is_combat_action_type(&action.action_type)
             && action.outcome.hit == Some(true)
-            && preceding_red_stun_target.is_some_and(|stun_target| {
-                infer_combat_target(line).is_some_and(|attack_target| {
-                    normalize_combatant_name(stun_target)
-                        == normalize_combatant_name(&attack_target)
-                })
+            && preceding_red_stun_message.is_some_and(|stun_message| {
+                infer_combat_target(line)
+                    .or_else(|| action.state_before.target.clone())
+                    .is_some_and(|target| {
+                        !target.trim().is_empty()
+                            && stun_message.to_lowercase().contains(&target.to_lowercase())
+                    })
             });
     }
     action.outcome.caused_knockdown |= lower.contains("knock")
@@ -1506,7 +1495,7 @@ fn ensure_action_for_result(
                 &mut action,
                 line,
                 true,
-                parser.preceding_red_stun_target.as_deref(),
+                parser.preceding_red_stun_message.as_deref(),
             );
             action.status = "result_received".to_string();
             parser.action_updates.push(action);
@@ -1531,7 +1520,7 @@ fn ensure_action_for_result(
             &mut action,
             line,
             true,
-            parser.preceding_red_stun_target.as_deref(),
+            parser.preceding_red_stun_message.as_deref(),
         );
         action.status = "completed".to_string();
         parser.action_updates.push(action);
@@ -1576,7 +1565,7 @@ fn ensure_action_for_result(
                 &mut action,
                 line,
                 true,
-                parser.preceding_red_stun_target.as_deref(),
+                parser.preceding_red_stun_message.as_deref(),
             );
             action.status = "result_received".to_string();
             parser.action_updates.push(action);
@@ -1624,7 +1613,7 @@ fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_res
             action,
             parsed_line,
             is_result_line,
-            parser.preceding_red_stun_target.as_deref(),
+            parser.preceding_red_stun_message.as_deref(),
         );
         if action.outcome.attack.is_some() {
             action.skill_ranks = action
@@ -2193,9 +2182,10 @@ fn update_wielded_items(
 fn process_game_line(parser: &mut ParserState, source_line: &str) {
     let line = clean_game_line(source_line);
     if line.is_empty() {
+        parser.preceding_red_stun_message = None;
         return;
     }
-    let current_red_stun_target = red_stun_target(source_line, &line);
+    let current_red_stun_message = red_stun_message(source_line, &line);
     let lower = line.to_lowercase();
     let now = Local::now().timestamp_millis();
     ensure_action_for_busy_start(parser, &line, now);
@@ -2965,7 +2955,7 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
             );
         }
     }
-    parser.preceding_red_stun_target = current_red_stun_target;
+    parser.preceding_red_stun_message = current_red_stun_message;
 }
 
 fn infer_combat_target(line: &str) -> Option<String> {
@@ -2973,7 +2963,7 @@ fn infer_combat_target(line: &str) -> Option<String> {
         .split_once(']')
         .map(|(_, action)| action.trim())
         .unwrap_or(line);
-    if !action.to_lowercase().starts_with("you ") {
+    if !action.to_lowercase().contains("you ") {
         return None;
     }
     let lower = action.to_lowercase();
@@ -4794,18 +4784,19 @@ mod tests {
     }
 
     #[test]
-    fn records_stun_only_for_a_red_pre_attack_message_on_the_hit_target() {
+    fn records_stun_when_the_immediately_preceding_red_message_contains_action_target() {
         fn caused_stun(
             stun_line: Option<&str>,
             intervening_line: Option<&str>,
             attack: &str,
+            recorded_target: Option<&str>,
         ) -> bool {
             let character_name = "Launrentinus Aelius";
             let parser = Arc::new(Mutex::new(ParserState {
                 active_character: Some(character_name.to_string()),
                 offensive_colors: BTreeMap::from([(
                     character_name.to_string(),
-                    "#00cd20".to_string(),
+                    "#228b22".to_string(),
                 )]),
                 ..ParserState::default()
             }));
@@ -4813,7 +4804,8 @@ mod tests {
                 character_name.to_string(),
                 CharacterState {
                     name: character_name.to_string(),
-                    offensive_color: Some("#00cd20".to_string()),
+                    offensive_color: Some("#228b22".to_string()),
+                    target: recorded_target.map(str::to_string),
                     ..CharacterState::default()
                 },
             );
@@ -4842,41 +4834,48 @@ mod tests {
             action.outcome.caused_stun
         }
 
-        let stun = "<font color=\"red\">The decaying recruit is stunned!</font>";
-        let hit = "<font color=\"#00CD20\">[Success: 5, Roll: 26] You pivot smoothly, snapping a chop into a decaying recruit with your axe!</font>";
-        let miss = "<font color=\"#00CD20\">[Success: 5, Roll: 26] You pivot smoothly, snapping a chop at a decaying recruit, but miss.</font>";
+        let stun = "   </font><font color=\"#e12000\">   A massive aralex is stunned!</font>";
+        let hit = "</font><font color=\"#228B22\">[Success: 40, Roll: 75] Tilting your shield forward, you slam the rim up into a massive aralex! </font><font color=\"#7CFC00\"> Critical Hit! </font>";
+        let observed_stun =
+            "   </font><font color=\"#e12000\">   An oversized aralex is stunned!</font>";
+        let observed_hit = "</font><font color=\"#228B22\">[Success: 25, Roll: 91] Tilting your shield forward, you slam the rim up into an oversized aralex! </font><font color=\"#7CFC00\"> Critical Hit! </font><font color=\"#7CFC00\">Shocking slash to the head. </font><font color=\"#228B22\"></font></font>";
+        let miss = "<font color=\"#228b22\">[Success: 40, Roll: 75] You swing at a massive aralex, but miss.</font>";
+        let targetless_hit = "<font color=\"#228b22\">[Success: 40, Roll: 75] You perform a powerful maneuver!</font>";
 
         assert_eq!(
-            red_stun_target(stun, &clean_game_line(stun)).as_deref(),
-            Some("The decaying recruit")
+            red_stun_message(stun, &clean_game_line(stun)).as_deref(),
+            Some("A massive aralex is stunned!")
         );
-        assert_eq!(
-            infer_combat_target(&clean_game_line(hit)).as_deref(),
-            Some("decaying recruit")
-        );
-        assert!(caused_stun(Some(stun), None, hit));
-        assert!(!caused_stun(
-            Some("<font color=\"red\">A reeking recruit is stunned!</font>"),
+        assert!(caused_stun(Some(stun), None, hit, Some("massive aralex")));
+        assert!(caused_stun(Some(stun), None, hit, Some("MASSIVE ARalex")));
+        assert!(caused_stun(Some(stun), None, hit, Some("reeking recruit")));
+        assert!(caused_stun(
+            Some(observed_stun),
             None,
-            hit
+            observed_hit,
+            Some("massive aralex")
         ));
-        assert!(!caused_stun(Some(stun), None, miss));
+        assert!(caused_stun(Some(observed_stun), None, observed_hit, None));
+        assert!(!caused_stun(Some(stun), None, miss, Some("massive aralex")));
         assert!(!caused_stun(
-            Some("<font color=\"red\">The decaying recruit is no longer stunned.</font>"),
+            Some("<font color=\"#e12000\">A massive aralex is no longer stunned!</font>"),
             None,
-            hit
+            hit,
+            Some("massive aralex")
         ));
         assert!(!caused_stun(
-            Some("<font color=\"#00CD20\">The decaying recruit is stunned!</font>"),
+            Some("<font color=\"red\">A massive aralex is stunned!</font>"),
             None,
-            hit
+            hit,
+            Some("massive aralex")
         ));
         assert!(!caused_stun(
             Some(stun),
             Some("You hear a distant shout."),
-            hit
+            hit,
+            Some("massive aralex")
         ));
-        assert!(!caused_stun(None, None, hit));
+        assert!(!caused_stun(Some(stun), None, targetless_hit, None));
     }
 
     #[test]
