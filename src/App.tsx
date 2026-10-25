@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -916,6 +916,23 @@ function parseInsertedCommand(value: string): { command: string; waitKind: "busy
   return { command: match[1].trim(), waitKind: "busy", waitValue: "" };
 }
 
+function readFontSizePreference(key: string, defaultSize: number) {
+  const storedSize = Number(localStorage.getItem(key));
+  return Number.isFinite(storedSize) && storedSize >= 8 && storedSize <= 32 ? storedSize : defaultSize;
+}
+
+const fontFamilyOptions = [
+  { label: "Consolas", value: 'Consolas, "Courier New", monospace' },
+  { label: "Cascadia Mono", value: '"Cascadia Mono", Consolas, monospace' },
+  { label: "Courier New", value: '"Courier New", monospace' },
+  { label: "Lucida Console", value: '"Lucida Console", monospace' },
+  { label: "Arial", value: "Arial, sans-serif" },
+  { label: "Segoe UI", value: '"Segoe UI", sans-serif' },
+  { label: "Verdana", value: "Verdana, sans-serif" },
+  { label: "Georgia", value: "Georgia, serif" },
+  { label: "Times New Roman", value: '"Times New Roman", serif' },
+];
+
 function ClientApp() {
   const defaultRawFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Raw";
   const defaultScreenFolder = "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Screen";
@@ -952,6 +969,10 @@ function ClientApp() {
   const [rawTimestamps, setRawTimestamps] = useState(() => localStorage.getItem("iridine.rawTimestamps") === "true");
   const [displayTimestamps, setDisplayTimestamps] = useState(() => localStorage.getItem("iridine.displayTimestamps") === "true");
   const [communicationsOnly, setCommunicationsOnly] = useState(() => localStorage.getItem("iridine.communicationsOnly") === "true");
+  const [transcriptFontFamily, setTranscriptFontFamily] = useState(() => localStorage.getItem("iridine.transcriptFontFamily") || 'Consolas, "Courier New", monospace');
+  const [transcriptFontSize, setTranscriptFontSize] = useState(() => readFontSizePreference("iridine.transcriptFontSize", 16));
+  const [menuFontFamily, setMenuFontFamily] = useState(() => localStorage.getItem("iridine.menuFontFamily") || 'Consolas, "Courier New", monospace');
+  const [menuFontSize, setMenuFontSize] = useState(() => readFontSizePreference("iridine.menuFontSize", 14));
   const [screenLogTimestamps, setScreenLogTimestamps] = useState(() => localStorage.getItem("iridine.screenLogTimestamps") === "true");
   const [rawFolder] = useState(() => localStorage.getItem("iridine.rawFolder") || defaultRawFolder);
   const [screenFolder] = useState(() => localStorage.getItem("iridine.screenFolder") || defaultScreenFolder);
@@ -1625,6 +1646,12 @@ function ClientApp() {
   return (
     <main
       className="client"
+      style={{
+        "--transcript-font-family": transcriptFontFamily,
+        "--transcript-font-size": `${transcriptFontSize}px`,
+        "--menu-font-family": menuFontFamily,
+        "--menu-font-size": `${menuFontSize}px`,
+      } as CSSProperties}
       onPointerDownCapture={(event) => {
         if ((event.target as HTMLElement).closest("button, [role='button']")) {
           event.preventDefault();
@@ -1678,6 +1705,65 @@ function ClientApp() {
                   </button>
                   <label className="dropdown-check"><input type="checkbox" checked={displayTimestamps} onChange={(event) => saveDisplayTimestamps(event.target.checked)} /> Display timestamps</label>
                   <label className="dropdown-check"><input type="checkbox" checked={communicationsOnly} onChange={(event) => saveCommunicationsOnly(event.target.checked)} /> Show communications in COMMUNICATIONS display only.</label>
+                  <fieldset className="font-settings">
+                    <legend>Font</legend>
+                    <label>
+                      <span>Main Transcript Font:</span>
+                      <select
+                        value={transcriptFontFamily}
+                        aria-label="Main transcript font family"
+                        onChange={(event) => {
+                          setTranscriptFontFamily(event.target.value);
+                          localStorage.setItem("iridine.transcriptFontFamily", event.target.value);
+                        }}
+                      >
+                        {fontFamilyOptions.map((font) => <option key={font.value} value={font.value}>{font.label}</option>)}
+                      </select>
+                    </label>
+                    <label>
+                      <span>Transcript Font Size:</span>
+                      <input
+                        type="number"
+                        min="8"
+                        max="32"
+                        value={transcriptFontSize}
+                        onChange={(event) => {
+                          const size = Number(event.target.value);
+                          if (!Number.isFinite(size) || size < 8 || size > 32) return;
+                          setTranscriptFontSize(size);
+                          localStorage.setItem("iridine.transcriptFontSize", String(size));
+                        }}
+                      />
+                    </label>
+                    <label>
+                      <span>Menu Fonts:</span>
+                      <select
+                        value={menuFontFamily}
+                        aria-label="Menu font family"
+                        onChange={(event) => {
+                          setMenuFontFamily(event.target.value);
+                          localStorage.setItem("iridine.menuFontFamily", event.target.value);
+                        }}
+                      >
+                        {fontFamilyOptions.map((font) => <option key={font.value} value={font.value}>{font.label}</option>)}
+                      </select>
+                    </label>
+                    <label>
+                      <span>Menu Font Size:</span>
+                      <input
+                        type="number"
+                        min="8"
+                        max="32"
+                        value={menuFontSize}
+                        onChange={(event) => {
+                          const size = Number(event.target.value);
+                          if (!Number.isFinite(size) || size < 8 || size > 32) return;
+                          setMenuFontSize(size);
+                          localStorage.setItem("iridine.menuFontSize", String(size));
+                        }}
+                      />
+                    </label>
+                  </fieldset>
                 </div>
               )}
 

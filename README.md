@@ -7,6 +7,14 @@ Use **Connection → Verify Connection Status** to refresh the displayed
 connection state. **Connection → Reconnect** closes the current game socket,
 opens a new one, and restarts the login flow; log in again when prompted.
 
+## View and fonts
+
+Use **View → Font** to set the main transcript font family and size, and the
+menu font family and size. The transcript setting also controls the command
+bar; Communications remains 3px smaller and Current Events 4px smaller than
+the main transcript. Font settings are saved in the browser. Defaults preserve
+the original appearance: Consolas, 16px for the transcript, and 14px for menus.
+
 ## Error history
 
 The client appends detected failures and errors to `audit-history.jsonl`
