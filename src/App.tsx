@@ -43,6 +43,7 @@ type ClientCommandRequest = {
 };
 
 type RawStreamEvent = {
+  id: number;
   direction: "Receive" | "Send";
   text: string;
   timestamp_ms: number;
@@ -302,8 +303,21 @@ function parseMapExits(payload: string): MapExit[] {
 }
 
 function isCommunicationText(text: string) {
-  const normalizedText = text.replace(/&(?:amp;)?quot;|&#0*34;|&#x0*22;/gi, "\"").trim();
-  return /^(?:<[^>\r\n]*\bOOC\s*>\s*[^:\r\n]+,\s*["“]|<[^>\r\n]*\bthinks aloud:|you\s+(?:say|ask|tell|whisper|shout|yell)(?:\s+(?:to\s+)?[^,\r\n]+)?\s*,\s*["“]|[^:\r\n]{1,160}\s+(?:says|asks|whispers|shouts|yells|yell|tells)(?:\s+(?:to\s+)?you)?,\s*["“]|you send the thought\b|you feel .+\bthink\b|a rumor is circulating around:)/i.test(normalizedText);
+  const normalizedText = text
+    .replace(/&(?:amp;)?quot;|&#0*34;|&#x0*22;/gi, "\"")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .trim()
+    .replace(/^<\s*(you\s+think\s+aloud:[\s\S]*)\s*>$/i, "$1");
+  return /^(?:<[^>\r\n]*\bOOC\s*>\s*[^:\r\n]+,\s*["“]|<[^>\r\n]*\bthinks aloud:|you\s+think\s+aloud:|you\s+(?:say|ask|tell|whisper|shout|yell)(?:\s+(?:to\s+)?[^,\r\n]+)?\s*,\s*["“]|[^:\r\n]{1,160}\s+(?:says|asks|whispers|shouts|yells|yell|tells)(?:\s+(?:to\s+)?you)?,\s*["“]|you send the thought\b|you feel .+\bthink\b|a rumor is circulating around:)/i.test(normalizedText);
+}
+
+function mergeRawStreamEvents(...collections: RawStreamEvent[][]) {
+  const events = new Map<number, RawStreamEvent>();
+  collections.flat().forEach((event) => events.set(event.id, event));
+  return [...events.values()]
+    .sort((a, b) => a.id - b.id)
+    .slice(-MAX_RAW_STREAM_EVENTS);
 }
 
 function splitCommunicationText(text: string) {
@@ -1299,7 +1313,7 @@ function ClientApp() {
       markListenersReady();
     });
     const unlistenRaw = listen<RawStreamEvent>("raw-stream", (event) => {
-      setRawStream((current) => [...current, event.payload].slice(-MAX_RAW_STREAM_EVENTS));
+      setRawStream((current) => mergeRawStreamEvents(current, [event.payload]));
       if (event.payload.direction === "Receive") {
         automationRuntimeRef.current?.observeRawText(event.payload.text);
       }
@@ -1974,14 +1988,26 @@ function RawStreamWindow() {
   const scrollTopRef = useRef(0);
 
   useEffect(() => {
+    let active = true;
     let cleanup: (() => void) | undefined;
-    invoke<RawStreamEvent[]>("get_raw_history")
-      .then((history) => setEntries(history.slice(-MAX_RAW_STREAM_EVENTS)))
-      .catch((error) => console.error("Could not load raw stream history:", error));
     listen<RawStreamEvent>("raw-stream", (event) => {
-      setEntries((current) => [...current, event.payload].slice(-MAX_RAW_STREAM_EVENTS));
-    }).then((unlisten) => { cleanup = unlisten; });
-    return () => cleanup?.();
+      setEntries((current) => mergeRawStreamEvents(current, [event.payload]));
+    }).then((unlisten) => {
+      if (!active) {
+        unlisten();
+        return;
+      }
+      cleanup = unlisten;
+    });
+    invoke<RawStreamEvent[]>("get_raw_history")
+      .then((history) => {
+        if (active) setEntries((current) => mergeRawStreamEvents(current, history));
+      })
+      .catch((error) => console.error("Could not load raw stream history:", error));
+    return () => {
+      active = false;
+      cleanup?.();
+    };
   }, []);
 
   useLayoutEffect(() => {
@@ -2051,6 +2077,8 @@ function mergeActionRecords(existing: ActionRecord[], incoming: ActionRecord[]) 
 }
 
 type ActionHistoryTab = "combat-offensive" | "combat-defense" | "noncombat" | "unclassified";
+type ActionHistorySort = "date" | "character" | "actionType";
+type ActionHistoryBooleanFilter = "any" | "true" | "false";
 
 function getActionHistoryTab(record: ActionRecord): ActionHistoryTab {
   if (record.actionType === "combat.defense") {
@@ -2068,17 +2096,81 @@ function getActionHistoryTab(record: ActionRecord): ActionHistoryTab {
   return "unclassified";
 }
 
+function matchesBooleanFilter(value: boolean | null, filter: ActionHistoryBooleanFilter) {
+  if (filter === "any") return true;
+  if (value === null) return false;
+  return value === (filter === "true");
+}
+
 function ActionHistoryWindow() {
   const [records, setRecords] = useState<ActionRecord[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActionHistoryTab>("combat-offensive");
+  const [sortBarExpanded, setSortBarExpanded] = useState(false);
+  const [filterBarExpanded, setFilterBarExpanded] = useState(false);
+  const [sortBy, setSortBy] = useState<ActionHistorySort>("date");
+  const [sortDirection, setSortDirection] = useState<"newest" | "oldest">("newest");
+  const [filterStartDate, setFilterStartDate] = useState("");
+  const [filterEndDate, setFilterEndDate] = useState("");
+  const [filterActionType, setFilterActionType] = useState("");
+  const [filterHit, setFilterHit] = useState<ActionHistoryBooleanFilter>("any");
+  const [filterAttack, setFilterAttack] = useState("");
+  const [filterDamage, setFilterDamage] = useState<ActionHistoryBooleanFilter>("any");
+  const [filterCrit, setFilterCrit] = useState<ActionHistoryBooleanFilter>("any");
+  const [filterBleeding, setFilterBleeding] = useState<ActionHistoryBooleanFilter>("any");
+  const [filterStun, setFilterStun] = useState<ActionHistoryBooleanFilter>("any");
+  const [filterTriggeredCo, setFilterTriggeredCo] = useState<ActionHistoryBooleanFilter>("any");
+  const [filterBrokeBone, setFilterBrokeBone] = useState<ActionHistoryBooleanFilter>("any");
   const tabs: { id: ActionHistoryTab; label: string }[] = [
     { id: "combat-offensive", label: "Combat Offensive" },
     { id: "combat-defense", label: "Combat Defense" },
     { id: "noncombat", label: "Non-combat" },
     { id: "unclassified", label: "Unclassified" },
   ];
-  const visibleRecords = records.filter((record) => getActionHistoryTab(record) === activeTab);
+  const actionTypes = [...new Set(records.map((record) => record.actionType))].sort((a, b) => a.localeCompare(b));
+  const filteredRecords = records.filter((record) => {
+    if (getActionHistoryTab(record) !== activeTab) return false;
+    if (filterStartDate && record.sentAtMs < new Date(`${filterStartDate}T00:00:00`).getTime()) return false;
+    if (filterEndDate && record.sentAtMs > new Date(`${filterEndDate}T23:59:59.999`).getTime()) return false;
+    if (filterActionType && record.actionType !== filterActionType) return false;
+    if (!matchesBooleanFilter(record.outcome.hit, filterHit)) return false;
+    if (filterAttack && !record.outcome.attack?.toLowerCase().includes(filterAttack.trim().toLowerCase())) return false;
+    if (!matchesBooleanFilter(record.outcome.damage.length > 0, filterDamage)) return false;
+    if (!matchesBooleanFilter(record.outcome.crit, filterCrit)
+      || !matchesBooleanFilter(record.outcome.causedBleeding, filterBleeding)
+      || !matchesBooleanFilter(record.outcome.causedStun, filterStun)
+      || !matchesBooleanFilter(record.outcome.triggeredCo, filterTriggeredCo)
+      || !matchesBooleanFilter(record.outcome.brokeBone, filterBrokeBone)) return false;
+    return true;
+  });
+  const visibleRecords = [...filteredRecords].sort((a, b) => {
+    const direction = sortDirection === "newest" ? -1 : 1;
+    if (sortBy === "character") {
+      const characterOrder = (a.character ?? "").localeCompare(b.character ?? "");
+      if (characterOrder !== 0) return characterOrder;
+    } else if (sortBy === "actionType") {
+      const typeOrder = a.actionType.localeCompare(b.actionType);
+      if (typeOrder !== 0) return typeOrder;
+    }
+    return (a.sentAtMs - b.sentAtMs) * direction;
+  });
+  const booleanFilterOptions: { value: ActionHistoryBooleanFilter; label: string }[] = [
+    { value: "any", label: "Any" },
+    { value: "true", label: "Yes" },
+    { value: "false", label: "No" },
+  ];
+  const booleanFilterSelect = (
+    label: string,
+    value: ActionHistoryBooleanFilter,
+    setValue: (value: ActionHistoryBooleanFilter) => void,
+  ) => (
+    <label className="action-history-control">
+      <span>{label}</span>
+      <select value={value} onChange={(event) => setValue(event.target.value as ActionHistoryBooleanFilter)}>
+        {booleanFilterOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+      </select>
+    </label>
+  );
 
   async function refreshHistory() {
     try {
@@ -2140,10 +2232,75 @@ function ActionHistoryWindow() {
           </button>
         ))}
       </div>
+      <section className="action-history-toolbar" aria-label="Action history sorting">
+        <div className="action-history-toolbar-heading">
+          <strong>Sort</strong>
+          <button type="button" onClick={() => setSortBarExpanded((expanded) => !expanded)}>
+            {sortBarExpanded ? "Collapse" : "Expand"}
+          </button>
+        </div>
+        {sortBarExpanded && (
+          <div className="action-history-controls">
+            <label className="action-history-control">
+              <span>Sort by</span>
+              <select value={sortBy} onChange={(event) => setSortBy(event.target.value as ActionHistorySort)}>
+                <option value="date">Date</option>
+                <option value="character">Character</option>
+                <option value="actionType">Action type</option>
+              </select>
+            </label>
+            <label className="action-history-control">
+              <span>Date order</span>
+              <select value={sortDirection} onChange={(event) => setSortDirection(event.target.value as "newest" | "oldest")}>
+                <option value="newest">Newest first</option>
+                <option value="oldest">Oldest first</option>
+              </select>
+            </label>
+          </div>
+        )}
+      </section>
+      <section className="action-history-toolbar" aria-label="Action history filters">
+        <div className="action-history-toolbar-heading">
+          <strong>Filter</strong>
+          <button type="button" onClick={() => setFilterBarExpanded((expanded) => !expanded)}>
+            {filterBarExpanded ? "Collapse" : "Expand"}
+          </button>
+        </div>
+        {filterBarExpanded && (
+          <div className="action-history-controls">
+            <label className="action-history-control">
+              <span>From</span>
+              <input type="date" value={filterStartDate} onChange={(event) => setFilterStartDate(event.target.value)} />
+            </label>
+            <label className="action-history-control">
+              <span>To</span>
+              <input type="date" value={filterEndDate} onChange={(event) => setFilterEndDate(event.target.value)} />
+            </label>
+            <label className="action-history-control">
+              <span>Action type</span>
+              <select value={filterActionType} onChange={(event) => setFilterActionType(event.target.value)}>
+                <option value="">Any</option>
+                {actionTypes.map((actionType) => <option key={actionType} value={actionType}>{actionType}</option>)}
+              </select>
+            </label>
+            {booleanFilterSelect("Hit", filterHit, setFilterHit)}
+            <label className="action-history-control action-history-attack-filter">
+              <span>Attack text</span>
+              <input type="search" value={filterAttack} onChange={(event) => setFilterAttack(event.target.value)} placeholder="Contains..." />
+            </label>
+            {booleanFilterSelect("Damage", filterDamage, setFilterDamage)}
+            {booleanFilterSelect("Crit", filterCrit, setFilterCrit)}
+            {booleanFilterSelect("Caused bleeding", filterBleeding, setFilterBleeding)}
+            {booleanFilterSelect("Caused stun", filterStun, setFilterStun)}
+            {booleanFilterSelect("Triggered CO", filterTriggeredCo, setFilterTriggeredCo)}
+            {booleanFilterSelect("Broke bone", filterBrokeBone, setFilterBrokeBone)}
+          </div>
+        )}
+      </section>
       {error && <div className="audit-error">{error}</div>}
       <div className="audit-content">
-        {visibleRecords.length === 0 && <div className="audit-empty">No {tabs.find((tab) => tab.id === activeTab)?.label ?? activeTab} action records yet.</div>}
-        {[...visibleRecords].reverse().map((record) => (
+        {visibleRecords.length === 0 && <div className="audit-empty">No matching {tabs.find((tab) => tab.id === activeTab)?.label ?? activeTab} action records.</div>}
+        {visibleRecords.map((record) => (
           <article className="audit-event action-record" key={record.id}>
             <div className="audit-event-heading">
               <span className="audit-event-type">{record.actionName}</span>

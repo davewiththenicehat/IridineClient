@@ -339,6 +339,7 @@ fn emit_output(app: &AppHandle, text: impl Into<String>, input_mode: Option<Stri
 
 #[derive(Serialize, Clone)]
 struct RawStreamEvent {
+    id: u64,
     direction: String,
     text: String,
     timestamp_ms: i64,
@@ -368,6 +369,7 @@ fn log_directory() -> std::path::PathBuf {
 static RAW_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 static SCREEN_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 static RAW_HISTORY: OnceLock<Mutex<Vec<RawStreamEvent>>> = OnceLock::new();
+static NEXT_RAW_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 static LOGGING_SETTINGS: OnceLock<Mutex<LoggingSettings>> = OnceLock::new();
 static CHATGPT_BRIDGE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 static AUDIT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -828,6 +830,7 @@ fn log_raw(app: &AppHandle, direction: &str, text: &str, command_id: Option<Stri
     let timestamp = Local::now();
     let timestamp_ms = timestamp.timestamp_millis();
     let event = RawStreamEvent {
+        id: NEXT_RAW_STREAM_ID.fetch_add(1, Ordering::Relaxed),
         direction: direction.to_string(),
         text: text.to_string(),
         timestamp_ms,

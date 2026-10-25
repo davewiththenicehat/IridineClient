@@ -1104,6 +1104,70 @@ min-height: 0; }
   color: #e8efed;
 }
 
+.action-history-toolbar {
+  flex: 0 0 auto;
+  border-bottom: 1px solid #30383b;
+  background: #1b2021;
+  padding: 6px 12px;
+}
+
+.action-history-toolbar-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: #d8b37d;
+  font-size: 11px;
+}
+
+.action-history-toolbar-heading button {
+  border: 1px solid #3b4445;
+  border-radius: 3px;
+  background: #202526;
+  color: #a9b8b6;
+  padding: 3px 8px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 10px;
+}
+
+.action-history-toolbar-heading button:hover {
+  background: #303b3d;
+  color: #e8efed;
+}
+
+.action-history-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 8px 12px;
+  padding: 8px 0 2px;
+}
+
+.action-history-control {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  color: #9aabaa;
+  font-size: 10px;
+}
+
+.action-history-control input,
+.action-history-control select {
+  min-width: 100px;
+  max-width: 220px;
+  border: 1px solid #3b4445;
+  border-radius: 3px;
+  background: #141819;
+  color: #d4d4d4;
+  padding: 4px 6px;
+  font: inherit;
+  font-size: 11px;
+}
+
+.action-history-attack-filter input {
+  min-width: 150px;
+}
+
 .action-record summary {
   cursor: pointer;
 }
