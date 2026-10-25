@@ -139,7 +139,9 @@ A no-longer-busy response also completes an action when the latest
 parsed character state already says the character is not busy. Combat outcomes
 retain the cleaned complete attack line and any parsed
 damage descriptions with locations, or an absorption message when no wound
-description is present. Combat records also retain the specific action's rank.
+description is present. Bone breaks are detected from the attack text's crack
+and shattering messages or a parsed fracture damage type. Combat records also
+retain the specific action's rank.
 Room-wide damage messages are not copied into action history. Wound condition
 is tracked separately from the character's `cond` response. Existing
 `action-history.jsonl` records are still loaded for backward

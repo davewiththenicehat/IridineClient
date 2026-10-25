@@ -1416,6 +1416,38 @@ fn red_stun_message(source_line: &str, line: &str) -> Option<String> {
     has_stun_phrase.then(|| line.trim().to_string())
 }
 
+fn indicates_bone_break(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    let break_phrases = [
+        "a painful crack is heard",
+        "something cracks!",
+        "sound of cracking bones fills your ears",
+        "you hear a gut-wrenching crack",
+        "you hear something shatter!",
+        "shattering it!",
+        "you hear the sounds of bone shattering",
+        "bone-shattering blow to",
+        "shoulder joint shatters bones",
+    ];
+    let shatters_pronoun = lower.split("shattering ").skip(1).any(|remainder| {
+        [
+            "he", "him", "his", "she", "her", "it", "they", "them", "their",
+        ]
+        .iter()
+        .any(|pronoun| {
+            remainder
+                .strip_prefix(pronoun)
+                .and_then(|suffix| suffix.chars().next())
+                .map_or(true, |character| !character.is_ascii_alphabetic())
+        })
+    });
+    break_phrases.iter().any(|phrase| lower.contains(phrase))
+        || shatters_pronoun
+        || parse_damage_outcomes(line)
+            .iter()
+            .any(|outcome| outcome.damage.eq_ignore_ascii_case("fracture"))
+}
+
 fn update_action_outcome(
     action: &mut ActionRecord,
     line: &str,
@@ -1470,9 +1502,7 @@ fn update_action_outcome(
         || lower.contains("knocks it sprawling")
         || lower.contains("to the ground");
     action.outcome.triggered_co |= is_cunning_opportunist_trigger(line);
-    action.outcome.broke_bone |= (lower.contains("break") || lower.contains("broken"))
-        && lower.contains("bone")
-        || lower.contains("fracture");
+    action.outcome.broke_bone |= is_result_line && indicates_bone_break(line);
 }
 
 fn ensure_action_for_result(
@@ -4986,6 +5016,60 @@ mod tests {
                 .map(String::as_str),
             Some("#00cd20")
         );
+    }
+
+    #[test]
+    fn records_bone_breaks_from_attack_indicators() {
+        for example in [
+            "A painful CRACK is heard when the weapon strikes!",
+            "Jolting bash to the left hand. Something cracks!",
+            "The sound of cracking bones fills your ears.",
+            "You hear a gut-wrenching CRACK!",
+            "You hear something shatter!",
+            "You hear the sounds of bone shattering.",
+            "Bone-shattering blow to the shoulder.",
+            "A blow shattering her elbow!",
+            "A blow shattering him!",
+            "The shoulder joint shatters bones.",
+            "He suffers a fracture to his hand.",
+        ] {
+            assert!(
+                indicates_bone_break(example),
+                "expected bone-break indicator in: {example}"
+            );
+        }
+        assert!(!indicates_bone_break(
+            "A painful blow leaves a broken bone-shaped weapon on the ground."
+        ));
+
+        let character_name = "Launrentinus Aelius";
+        let parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some(character_name.to_string()),
+            offensive_colors: BTreeMap::from([(character_name.to_string(), "#228b22".to_string())]),
+            ..ParserState::default()
+        }));
+        parser.lock().unwrap().characters.insert(
+            character_name.to_string(),
+            CharacterState {
+                name: character_name.to_string(),
+                offensive_color: Some("#228b22".to_string()),
+                ..CharacterState::default()
+            },
+        );
+        begin_action_command(&parser, "command_bone_break_test", "attack target").unwrap();
+        process_input_chunk(
+            &mut parser.lock().unwrap(),
+            "<font color=\"#228B22\">[Success: 5, Roll: 63] You deliver a heavy blow! </font><font color=\"#7CFC00\">A painful CRACK is heard when the weapon strikes!</font>\r",
+        );
+
+        let parser = parser.lock().unwrap();
+        let action = parser
+            .action_updates
+            .iter()
+            .rev()
+            .find(|action| action.command_id == "command_bone_break_test")
+            .unwrap();
+        assert!(action.outcome.broke_bone);
     }
 
     #[test]
