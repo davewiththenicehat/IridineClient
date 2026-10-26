@@ -157,10 +157,17 @@ differently colored defensive responses are classified separately. "Defensive"
 action records describe enemy attacks made against the player, as seen in the
 player's output; they are not actions initiated by the player. Non-combat
 skill actions are detected from untagged `[Success:` results at the beginning
-of a raw output line. Dual Axes command aliases and distinctive output phrases
-are classified using the
-[Dual Axes wiki](https://tec-wiki.com/dual-axes/); other actions remain
-unclassified rather than guessed.
+of a raw output line. Dual Axes action types are assigned only from distinctive
+server attack text, following the
+[Dual Axes wiki](https://tec-wiki.com/dual-axes/); sent command names and
+aliases are never used to infer an action type. Attacks without a confirmed
+output pattern remain unclassified rather than guessed. In particular,
+Frenzied Hack and Flank Hew remain unclassified until their server output
+patterns are known. The sent command is retained in action history as record
+metadata, but does not influence the detected action type. Distinctive miss
+messages are also used to classify moves when their successful-hit wording is
+different; detection uses the maneuver wording and does not depend on which
+axes are equipped.
 Room data is not collected yet; when added, its history will use `rooms.jsonl`.
 
 State is tracked separately for each character identified by a `stats`

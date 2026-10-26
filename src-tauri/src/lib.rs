@@ -1030,42 +1030,61 @@ fn action_state_snapshot(parser: &ParserState) -> ActionStateSnapshot {
         .unwrap_or_default()
 }
 
-fn dual_axes_action(command: &str) -> Option<(&'static str, &'static str)> {
-    let alias = command.split_whitespace().next()?.to_ascii_lowercase();
-    Some(match alias.as_str() {
-        "harrowguard" => (
-            "Dual Axes Harrower's Guard Stance",
-            "dual_axes.harrowers_guard",
-        ),
-        "offchop" | "ofcht" => ("Dual Axes Offhand Chop", "dual_axes.offhand_chop"),
-        "offpivot" => (
-            "Dual Axes Offhand Pivoting Jab",
-            "dual_axes.offhand_pivoting_jab",
-        ),
-        "ofpit" => (
-            "Dual Axes Offhand Pivoting Jab",
-            "dual_axes.offhand_pivoting_jab",
-        ),
-        "rotchop" | "roch" | "rocht" => ("Dual Axes Rotating Chop", "dual_axes.rotating_chop"),
-        "flankhew" => ("Dual Axes Flank Hew", "dual_axes.flank_hew"),
-        "handcleave" => ("Dual Axes Hand Cleave", "dual_axes.hand_cleave"),
-        "offcrush" => ("Dual Axes Offhand Crush", "dual_axes.offhand_crush"),
-        "onslaught" => ("Dual Axes Onslaught", "dual_axes.onslaught"),
-        "pollsmash" => ("Dual Axes Poll Smash", "dual_axes.poll_smash"),
-        "sunderchop" => ("Dual Axes Sundering Chop", "dual_axes.sundering_chop"),
-        "sweepcleave" => ("Dual Axes Sweeping Cleave", "dual_axes.sweeping_cleave"),
-        "wolfshew" => ("Dual Axes Wolf's Hew", "dual_axes.wolfs_hew"),
-        "fhack" => ("Dual Axes Frenzied Hack", "dual_axes.frenzied_hack"),
-        "harrow" => ("Dual Axes Harrowing", "dual_axes.harrowing"),
-        "twinfangs" => ("Dual Axes Twin Fangs", "dual_axes.twin_fangs"),
-        "wolfsgyre" => ("Dual Axes Wolf's Gyre", "dual_axes.wolfs_gyre"),
-        _ => return None,
-    })
-}
-
 fn classify_action_output(line: &str) -> Option<(&'static str, &'static str)> {
     let lower = line.to_lowercase();
-    if lower.contains("you pivot through a complete rotation, chopping into") {
+    if lower.contains("you bring both your ")
+        && lower.contains(" downward at ")
+        && lower.contains(", but miss")
+    {
+        Some(("Dual Axes Twin Fangs", "dual_axes.twin_fangs"))
+    } else if lower.contains("you pivot and jab the horn of your off-hand")
+        && lower.contains(" at ")
+        && lower.contains(", but miss")
+    {
+        Some((
+            "Dual Axes Offhand Pivoting Jab",
+            "dual_axes.offhand_pivoting_jab",
+        ))
+    } else if lower.contains("you pivot and chop with your")
+        && lower.contains(" at ")
+        && lower.contains(", but miss")
+    {
+        Some(("Dual Axes Offhand Chop", "dual_axes.offhand_chop"))
+    } else if lower.contains("you drive the poll of your")
+        && lower.contains(" forward at ")
+        && lower.contains(", but miss")
+    {
+        Some(("Dual Axes Offhand Crush", "dual_axes.offhand_crush"))
+    } else if lower.contains("you step forward to chop at ")
+        && lower.contains(" with your ")
+        && lower.contains(", but miss")
+    {
+        Some(("Dual Axes Wolf's Hew", "dual_axes.wolfs_hew"))
+    } else if lower.contains("you chop at ")
+        && lower.contains("'s weapon hand with your")
+        && lower.contains(", but miss")
+    {
+        Some(("Dual Axes Hand Cleave", "dual_axes.hand_cleave"))
+    } else if lower.contains("you swing your")
+        && lower.contains(" into a rotating chop at ")
+        && lower.contains(", but miss")
+    {
+        Some(("Dual Axes Rotating Chop", "dual_axes.rotating_chop"))
+    } else if lower.contains("you step forward to strike ")
+        && lower.contains(" with your ")
+        && lower.contains(", but miss")
+    {
+        Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
+    } else if lower.contains("you sweep your")
+        && lower.contains(" in a cleaving arc at ")
+        && lower.contains(", but miss")
+    {
+        Some(("Dual Axes Sweeping Cleave", "dual_axes.sweeping_cleave"))
+    } else if lower.contains("you pivot through a rotational chop at ")
+        && lower.contains("but fail to connect")
+    {
+        Some(("Dual Axes Wolf's Gyre", "dual_axes.wolfs_gyre"))
+    } else if lower.contains("you pivot through a complete rotation, chopping into") {
         Some(("Dual Axes Wolf's Gyre", "dual_axes.wolfs_gyre"))
     } else if lower.contains("rapid, alternating sequence of heavy chops") {
         Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
@@ -1080,12 +1099,22 @@ fn classify_action_output(line: &str) -> Option<(&'static str, &'static str)> {
         Some(("Dual Axes Rotating Chop", "dual_axes.rotating_chop"))
     } else if lower.contains("slam the blunt poll") {
         Some(("Dual Axes Offhand Crush", "dual_axes.offhand_crush"))
-    } else if lower.contains("sudden, erratic arc") {
+    } else if lower.contains("sudden, erratic arc") || lower.contains("in an erratic arc") {
         Some(("Dual Axes Onslaught", "dual_axes.onslaught"))
     } else if lower.contains("heavy poll") && lower.contains("heavy smash") {
         Some(("Dual Axes Poll Smash", "dual_axes.poll_smash"))
     } else if lower.contains("low, wide cleaving arc") || lower.contains("low cleave") {
         Some(("Dual Axes Sweeping Cleave", "dual_axes.sweeping_cleave"))
+    } else if lower.contains("heavy sundering chop") {
+        Some(("Dual Axes Sundering Chop", "dual_axes.sundering_chop"))
+    } else if lower.contains("bring them down like twin fangs") {
+        Some(("Dual Axes Twin Fangs", "dual_axes.twin_fangs"))
+    } else if lower.contains("chop the bearded edge of your")
+        && lower.contains("levering hard against")
+    {
+        Some(("Dual Axes Hand Cleave", "dual_axes.hand_cleave"))
+    } else if lower.contains("hacking strike from your") {
+        Some(("Dual Axes Wolf's Hew", "dual_axes.wolfs_hew"))
     } else if lower.contains("you take up a menacing, rhythmic harrower's guard") {
         Some((
             "Dual Axes Harrower's Guard Stance",
@@ -1172,7 +1201,6 @@ fn begin_action_command(
         .lock()
         .map_err(|_| "Could not lock parser state to track action.".to_string())?;
     let timestamp_ms = Local::now().timestamp_millis();
-    let classified = dual_axes_action(command);
     let pending = PendingCommand {
         command_id: command_id.to_string(),
         command: command.trim().to_string(),
@@ -1180,20 +1208,7 @@ fn begin_action_command(
         sent_at_ms: timestamp_ms,
         state_before: action_state_snapshot(&parser),
     };
-    if let Some((action_name, action_type)) = classified {
-        if let Some(mut previous) = parser.active_action.take() {
-            previous.status = "superseded".to_string();
-            previous.fatigue_after = action_state_snapshot(&parser).fatigue;
-            parser.action_updates.push(previous);
-        }
-        parser.pending_command = Some(pending.clone());
-        let mut record = make_action_record(pending, action_name, action_type);
-        set_action_momentum(&mut record, parser.dual_axes_momentum);
-        parser.action_updates.push(record.clone());
-        parser.active_action = Some(record);
-    } else {
-        parser.pending_command = Some(pending);
-    }
+    parser.pending_command = Some(pending);
     Ok(())
 }
 
@@ -1559,14 +1574,7 @@ fn ensure_action_for_result(
         return Some(result_kind);
     }
     let classified = (result_kind == "combat.offense")
-        .then(|| {
-            classify_action_output(line).or_else(|| {
-                parser
-                    .pending_command
-                    .as_ref()
-                    .and_then(|pending| dual_axes_action(&pending.command))
-            })
-        })
+        .then(|| classify_action_output(line))
         .flatten();
     let pending = parser.pending_command.clone().filter(|pending| {
         timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
@@ -1622,9 +1630,8 @@ fn ensure_action_for_busy_start(parser: &mut ParserState, line: &str, timestamp_
         if timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
             && !is_non_action_command(&pending.command)
         {
-            let (action_name, action_type) = dual_axes_action(&pending.command)
-                .unwrap_or(("Unclassified Action", "action.unclassified"));
-            let mut action = make_action_record(pending, action_name, action_type);
+            let mut action =
+                make_action_record(pending, "Unclassified Action", "action.unclassified");
             set_action_momentum(&mut action, parser.dual_axes_momentum);
             action.status = "busy".to_string();
             parser.action_updates.push(action.clone());
@@ -1647,6 +1654,7 @@ fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_res
             is_result_line,
             parser.preceding_red_stun_message.as_deref(),
         );
+        set_action_momentum(action, parser.dual_axes_momentum);
         if action.outcome.attack.is_some() {
             action.skill_ranks = action
                 .character
@@ -1759,9 +1767,8 @@ fn push_parser_event(
             if timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
                 && !is_non_action_command(&pending.command)
             {
-                let (action_name, action_type) = dual_axes_action(&pending.command)
-                    .unwrap_or(("Unclassified Action", "action.unclassified"));
-                let mut action = make_action_record(pending, action_name, action_type);
+                let mut action =
+                    make_action_record(pending, "Unclassified Action", "action.unclassified");
                 set_action_momentum(&mut action, parser.dual_axes_momentum);
                 action.busy_started_at_ms = Some(timestamp_ms);
                 action.status = "busy".to_string();
@@ -4926,7 +4933,7 @@ mod tests {
             let mut parser = parser.lock().unwrap();
             process_input_chunk(
                 &mut parser,
-                "<font color=\"#00CD20\">[Success: 22, Roll: 31] You pivot and chop into a dummy.</font>\rThe rotational cadence quickens, your shoulders driving each recovery.\rYou are no longer busy.\r",
+                "<font color=\"#00CD20\">[Success: 22, Roll: 31] You pivot smoothly on your back foot, snapping a vicious chop into a dummy with your off-hand axe!</font>\rThe rotational cadence quickens, your shoulders driving each recovery.\rYou are no longer busy.\r",
             );
         }
         {
@@ -4941,7 +4948,7 @@ mod tests {
             let mut parser = parser.lock().unwrap();
             process_input_chunk(
                 &mut parser,
-                "<font color=\"#00CD20\">[Success: 22, Roll: 31] You sweep your axe into a dummy.</font>\rYou channel the momentum of your axes into the strike, releasing the rotational build.\rYou are no longer busy.\r",
+                "<font color=\"#00CD20\">[Success: 22, Roll: 31] You sweep your axe in a low, wide cleaving arc across a dummy, rotating smoothly into your follow-through!</font>\rYou channel the momentum of your axes into the strike, releasing the rotational build.\rYou are no longer busy.\r",
             );
         }
 
@@ -4970,7 +4977,7 @@ mod tests {
         );
 
         begin_action_command(&parser, "command_attack_details", "ofcht dummy").unwrap();
-        let attack = "</font><font color=\"#00CD20\">[Success: 5, Roll: 43] You swing your boison axe in a wide arc, aiming for a soldier in dark green armor's flank! He suffers a deep puncture to his right thigh. He suffers an abrasion to his left arm.</font>";
+        let attack = "</font><font color=\"#00CD20\">[Success: 5, Roll: 43] You pivot smoothly on your back foot, snapping a vicious chop into a soldier in dark green armor with your off-hand boison axe! He suffers a deep puncture to his right thigh. He suffers an abrasion to his left arm.</font>";
         process_input_chunk(&mut parser.lock().unwrap(), &format!("{attack}\r"));
 
         let parser = parser.lock().unwrap();
@@ -4980,7 +4987,7 @@ mod tests {
         assert_eq!(
             action.outcome.attack.as_deref(),
             Some(
-                "[Success: 5, Roll: 43] You swing your boison axe in a wide arc, aiming for a soldier in dark green armor's flank! He suffers a deep puncture to his right thigh. He suffers an abrasion to his left arm."
+                "[Success: 5, Roll: 43] You pivot smoothly on your back foot, snapping a vicious chop into a soldier in dark green armor with your off-hand boison axe! He suffers a deep puncture to his right thigh. He suffers an abrasion to his left arm."
             )
         );
         assert_eq!(action.outcome.damage.len(), 2);
@@ -5110,26 +5117,7 @@ mod tests {
     }
 
     #[test]
-    fn classifies_dual_axes_actions_from_wiki_command_and_output_patterns() {
-        assert_eq!(
-            dual_axes_action("harrow dummy"),
-            Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
-        );
-        assert_eq!(
-            dual_axes_action("ofcht target"),
-            Some(("Dual Axes Offhand Chop", "dual_axes.offhand_chop"))
-        );
-        assert_eq!(
-            dual_axes_action("ofpit target"),
-            Some((
-                "Dual Axes Offhand Pivoting Jab",
-                "dual_axes.offhand_pivoting_jab"
-            ))
-        );
-        assert_eq!(
-            dual_axes_action("rocht target"),
-            Some(("Dual Axes Rotating Chop", "dual_axes.rotating_chop"))
-        );
+    fn classifies_dual_axes_actions_from_server_output_patterns() {
         assert_eq!(
             classify_action_output(
                 "[Success: 5, Roll: 17] You pivot smoothly on your heels, driving a rotating chop into a rat!"
@@ -5142,6 +5130,77 @@ mod tests {
             ),
             Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
         );
+        for (attack, action) in [
+            (
+                "[Success: 5, Roll: 35] Putting your weight behind the heavy wedge of your bone axe, you drive a heavy sundering chop into a man with a crooked nose's defenses, biting deep into his protection!",
+                ("Dual Axes Sundering Chop", "dual_axes.sundering_chop"),
+            ),
+            (
+                "[Success: 51, Roll: 65] You raise both your boison axe and another axe overhead and bring them down like twin fangs toward a gigantic aralex!",
+                ("Dual Axes Twin Fangs", "dual_axes.twin_fangs"),
+            ),
+            (
+                "[Success: 25, Roll: 76] You chop the bearded edge of your bone axe into a man with a crooked nose's guard, levering hard against his weapon grip!",
+                ("Dual Axes Hand Cleave", "dual_axes.hand_cleave"),
+            ),
+            (
+                "[Success: 5, Roll: 75] You step inside a reeking recruit's guard with a hacking strike from your boison axe!",
+                ("Dual Axes Wolf's Hew", "dual_axes.wolfs_hew"),
+            ),
+            (
+                "[Success: 5, Roll: 16] You swing your bone axe in an erratic arc at a man with a crooked nose, but miss.",
+                ("Dual Axes Onslaught", "dual_axes.onslaught"),
+            ),
+        ] {
+            assert_eq!(classify_action_output(attack), Some(action), "{attack}");
+        }
+        for (attack, action) in [
+            (
+                "[Success: 49, Roll: 11] You bring both your boison axe and finely crafted black walnut-hafted axe with a boar jawbone blade downward at a decomposed old soldier, but miss. Knees slightly bent, a decomposed old soldier blocks upward against your boison axe with his tarnished tin gladius!",
+                ("Dual Axes Twin Fangs", "dual_axes.twin_fangs"),
+            ),
+            (
+                "[Success: 50, Roll: 38] You pivot and jab the horn of your off-hand finely crafted black walnut-hafted axe with a boar jawbone blade at a decomposed old soldier, but miss. Holding the blade of his tarnished tin gladius in front of him, a decomposed old soldier blocks your boison axe!",
+                (
+                    "Dual Axes Offhand Pivoting Jab",
+                    "dual_axes.offhand_pivoting_jab",
+                ),
+            ),
+            (
+                "[Success: 48, Roll: 23] You pivot and chop with your finely crafted black walnut-hafted axe with a boar jawbone blade at a decomposed old soldier, but miss. Knees slightly bent, a decomposed old soldier blocks upward against your boison axe with his tarnished tin gladius!",
+                ("Dual Axes Offhand Chop", "dual_axes.offhand_chop"),
+            ),
+            (
+                "[Success: 40, Roll: 14] You drive the poll of your finely crafted black walnut-hafted axe with a boar jawbone blade forward at a decomposed old soldier, but miss. A decomposed old soldier steps to the side, avoiding your attack.",
+                ("Dual Axes Offhand Crush", "dual_axes.offhand_crush"),
+            ),
+            (
+                "[Success: 85, Roll: 75] You step forward to chop at a decomposed old soldier with your boison axe, but miss. Knees slightly bent, a decomposed old soldier blocks upward against your boison axe with his tarnished tin gladius!",
+                ("Dual Axes Wolf's Hew", "dual_axes.wolfs_hew"),
+            ),
+            (
+                "[Success: 87, Roll: 83] You chop at a decomposed old soldier's weapon hand with your boison axe, but miss. A decomposed old soldier dodges your attack.",
+                ("Dual Axes Hand Cleave", "dual_axes.hand_cleave"),
+            ),
+            (
+                "[Success: 5, Roll: 2] You swing your boison axe into a rotating chop at a decomposed old soldier, but miss.",
+                ("Dual Axes Rotating Chop", "dual_axes.rotating_chop"),
+            ),
+            (
+                "[Success: 61, Roll: 11] You step forward to strike a decomposed old soldier with your boison axe and finely crafted black walnut-hafted axe with a boar jawbone blade, but miss. Knees slightly bent, a decomposed old soldier blocks upward against your boison axe with his chipped tin gladius!",
+                ("Dual Axes Harrowing", "dual_axes.harrowing"),
+            ),
+            (
+                "[Success: 5, Roll: 1] You sweep your boison axe in a cleaving arc at a rotting recruit, but miss. A rotting recruit jumps upward, his legs avoiding your attack!",
+                ("Dual Axes Sweeping Cleave", "dual_axes.sweeping_cleave"),
+            ),
+            (
+                "[Success: 5, Roll: 5] You pivot through a rotational chop at a rotting old soldier with your boison axe and finely crafted black walnut-hafted axe with a boar jawbone blade, but fail to connect. A rotting old soldier sways to the side, gracefully avoiding your attack.",
+                ("Dual Axes Wolf's Gyre", "dual_axes.wolfs_gyre"),
+            ),
+        ] {
+            assert_eq!(classify_action_output(attack), Some(action), "{attack}");
+        }
         for attack in [
             "[Success: 16, Roll: 65] You pivot through a complete rotation, chopping into a slimy old soldier with your bone axe before bringing your other axe around!",
             "[Success: 5, Roll: 94] You pivot through a complete rotation, chopping into a young brown-haired man with your bone axe before bringing your other axe around!",
@@ -5183,15 +5242,42 @@ mod tests {
                 .action_type,
             "dual_axes.wolfs_gyre"
         );
+
+        for (command_id, command) in [
+            ("command_frenzied_hack", "fhat target"),
+            ("command_flank_hew", "fht target"),
+        ] {
+            {
+                let mut parser = parser.lock().unwrap();
+                parser.active_action = None;
+                parser.pending_command = None;
+                parser.action_updates.clear();
+            }
+            begin_action_command(&parser, command_id, command).unwrap();
+            process_input_chunk(
+                &mut parser.lock().unwrap(),
+                "<font color=\"#00CD20\">[Success: 20, Roll: 30] You perform a successful axe maneuver!</font>\r",
+            );
+            assert_eq!(
+                parser
+                    .lock()
+                    .unwrap()
+                    .action_updates
+                    .last()
+                    .unwrap()
+                    .action_type,
+                "combat.unclassified"
+            );
+        }
     }
 
     #[test]
-    fn learns_offensive_colors_per_character_and_classifies_dual_axes_commands() {
+    fn learns_offensive_colors_per_character_and_classifies_dual_axes_output() {
         let parser = Arc::new(Mutex::new(ParserState {
             active_character: Some("Launrentinus Aelius".to_string()),
             ..ParserState::default()
         }));
-        begin_action_command(&parser, "command_1", "ofcht target").unwrap();
+        begin_action_command(&parser, "command_1", "unrelated input").unwrap();
         {
             let mut parser = parser.lock().unwrap();
             process_input_chunk(
@@ -5218,12 +5304,12 @@ mod tests {
             parser.action_updates.clear();
             set_active_character(&mut parser, "Second Character", "Character identified");
         }
-        begin_action_command(&parser, "command_2", "ofpit target").unwrap();
+        begin_action_command(&parser, "command_2", "another unrelated input").unwrap();
         {
             let mut parser = parser.lock().unwrap();
             process_input_chunk(
                 &mut parser,
-                "<font color=\"#00CD20\">[Success: 42, Roll: 17] You pivot and jab the horn of your off-hand axe into a target.</font>\r",
+                "<font color=\"#00CD20\">[Success: 42, Roll: 17] You pivot sharply on your lead foot, punching the sharp top horn of your off-hand axe directly into a target.</font>\r",
             );
 
             let second = parser.characters.get("Second Character").unwrap();
