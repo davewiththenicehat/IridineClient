@@ -2177,6 +2177,7 @@ function mergeActionRecords(existing: ActionRecord[], incoming: ActionRecord[]) 
 type ActionHistoryTab = "combat-offensive" | "combat-defense" | "noncombat" | "unclassified";
 type ActionHistorySort = "date" | "character" | "actionType";
 type ActionHistoryBooleanFilter = "any" | "true" | "false";
+type ActionHistorySuccessComparison = "" | "greaterThanOrEqual" | "lessThanOrEqual";
 
 function getActionHistoryTab(record: ActionRecord): ActionHistoryTab {
   if (record.actionType === "combat.defense") {
@@ -2212,6 +2213,8 @@ function ActionHistoryWindow() {
   const [filterEndDate, setFilterEndDate] = useState("");
   const [filterActionType, setFilterActionType] = useState("");
   const [filterHit, setFilterHit] = useState<ActionHistoryBooleanFilter>("any");
+  const [filterSuccessComparison, setFilterSuccessComparison] = useState<ActionHistorySuccessComparison>("");
+  const [filterSuccessValue, setFilterSuccessValue] = useState("");
   const [filterAttack, setFilterAttack] = useState("");
   const [filterDamage, setFilterDamage] = useState<ActionHistoryBooleanFilter>("any");
   const [filterCrit, setFilterCrit] = useState<ActionHistoryBooleanFilter>("any");
@@ -2232,6 +2235,13 @@ function ActionHistoryWindow() {
     if (filterEndDate && record.sentAtMs > new Date(`${filterEndDate}T23:59:59.999`).getTime()) return false;
     if (filterActionType && record.actionType !== filterActionType) return false;
     if (!matchesBooleanFilter(record.outcome.hit, filterHit)) return false;
+    if (filterSuccessComparison && filterSuccessValue !== "") {
+      const success = record.outcome.success;
+      const threshold = Number(filterSuccessValue);
+      if (success === null || !Number.isFinite(threshold)) return false;
+      if (filterSuccessComparison === "greaterThanOrEqual" && success < threshold) return false;
+      if (filterSuccessComparison === "lessThanOrEqual" && success > threshold) return false;
+    }
     if (filterAttack && !record.outcome.attack?.toLowerCase().includes(filterAttack.trim().toLowerCase())) return false;
     if (!matchesBooleanFilter(record.outcome.damage.length > 0, filterDamage)) return false;
     if (!matchesBooleanFilter(record.outcome.crit, filterCrit)
@@ -2382,6 +2392,30 @@ function ActionHistoryWindow() {
               </select>
             </label>
             {booleanFilterSelect("Hit", filterHit, setFilterHit)}
+            <label className="action-history-control">
+              <span>Success</span>
+              <select
+                value={filterSuccessComparison}
+                onChange={(event) => setFilterSuccessComparison(event.target.value as ActionHistorySuccessComparison)}
+              >
+                <option value="">Any</option>
+                <option value="greaterThanOrEqual">Greater than or equal to</option>
+                <option value="lessThanOrEqual">Less than or equal to</option>
+              </select>
+            </label>
+            {filterSuccessComparison && (
+              <label className="action-history-control">
+                <span>Success value</span>
+                <input
+                  type="number"
+                  min="1"
+                  max="100"
+                  value={filterSuccessValue}
+                  onChange={(event) => setFilterSuccessValue(event.target.value)}
+                  aria-label="Success value"
+                />
+              </label>
+            )}
             <label className="action-history-control action-history-attack-filter">
               <span>Attack text</span>
               <input type="search" value={filterAttack} onChange={(event) => setFilterAttack(event.target.value)} placeholder="Contains..." />
