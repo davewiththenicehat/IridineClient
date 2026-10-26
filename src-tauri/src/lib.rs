@@ -1065,7 +1065,9 @@ fn dual_axes_action(command: &str) -> Option<(&'static str, &'static str)> {
 
 fn classify_action_output(line: &str) -> Option<(&'static str, &'static str)> {
     let lower = line.to_lowercase();
-    if lower.contains("rapid, alternating sequence of heavy chops") {
+    if lower.contains("you pivot through a complete rotation, chopping into") {
+        Some(("Dual Axes Wolf's Gyre", "dual_axes.wolfs_gyre"))
+    } else if lower.contains("rapid, alternating sequence of heavy chops") {
         Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
     } else if lower.contains("snapping a vicious chop into") {
         Some(("Dual Axes Offhand Chop", "dual_axes.offhand_chop"))
@@ -5139,6 +5141,47 @@ mod tests {
                 "[Success: 5, Roll: 63] You deliver a rapid, alternating sequence of heavy chops with your paired axes."
             ),
             Some(("Dual Axes Harrowing", "dual_axes.harrowing"))
+        );
+        for attack in [
+            "[Success: 16, Roll: 65] You pivot through a complete rotation, chopping into a slimy old soldier with your bone axe before bringing your other axe around!",
+            "[Success: 5, Roll: 94] You pivot through a complete rotation, chopping into a young brown-haired man with your bone axe before bringing your other axe around!",
+            "[Success: 16, Roll: 60] You pivot through a complete rotation, chopping into a slimy old soldier with your bone axe before bringing your other axe around!",
+            "[Success: 5, Roll: 17] You pivot through a complete rotation, chopping into a rotting old soldier with your bone axe before bringing your other axe around!",
+        ] {
+            assert_eq!(
+                classify_action_output(attack),
+                Some(("Dual Axes Wolf's Gyre", "dual_axes.wolfs_gyre"))
+            );
+        }
+
+        let character_name = "Launrentinus Aelius";
+        let parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some(character_name.to_string()),
+            offensive_colors: BTreeMap::from([(character_name.to_string(), "#00cd20".to_string())]),
+            ..ParserState::default()
+        }));
+        parser.lock().unwrap().characters.insert(
+            character_name.to_string(),
+            CharacterState {
+                name: character_name.to_string(),
+                offensive_color: Some("#00cd20".to_string()),
+                ..CharacterState::default()
+            },
+        );
+        begin_action_command(&parser, "command_wolfs_gyre", "unknown target").unwrap();
+        process_input_chunk(
+            &mut parser.lock().unwrap(),
+            "<font color=\"#00CD20\">[Success: 16, Roll: 65] You pivot through a complete rotation, chopping into a slimy old soldier with your bone axe before bringing your finely crafted oak-hafted axe with a wolf jawbone blade around on the follow-through! He suffers a deep cut to his chest.</font>\r",
+        );
+        assert_eq!(
+            parser
+                .lock()
+                .unwrap()
+                .action_updates
+                .last()
+                .unwrap()
+                .action_type,
+            "dual_axes.wolfs_gyre"
         );
     }
 
