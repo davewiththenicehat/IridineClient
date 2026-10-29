@@ -612,8 +612,7 @@ function MiniMap({ rooms, exits }: { rooms: MapRoom[]; exits: MapExit[] }) {
         const dx = horizontal || diagonal ? 2 : 0;
         const dy = !horizontal && diagonal ? ((exit.direction === "ne" || exit.direction === "sw") ? -2 : 2) : (!horizontal ? 2 : 0);
         return <g key={index}>
-          <line x1={cx - dx} y1={cy - dy} x2={cx + dx} y2={cy + dy} className="minimap-exit-line" />
-          {!exit.open && <g className="minimap-lock" transform={`translate(${cx - 2}, ${cy - 3})`}><rect x="0" y="2" width="4" height="4" rx=".5" /><path d="M1 2V1a1 1 0 0 1 2 0v1" /></g>}
+          <line x1={cx - dx} y1={cy - dy} x2={cx + dx} y2={cy + dy} className={`minimap-exit-line ${exit.open ? "minimap-exit-open" : "minimap-exit-closed"}`} />
         </g>;
       })}
       {rooms.length === 0 && <text x="120" y="124" textAnchor="middle" className="minimap-empty">Awaiting map data</text>}

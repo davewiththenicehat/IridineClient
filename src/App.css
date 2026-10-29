@@ -469,10 +469,10 @@ min-height: 0; }
 .minimap-svg { display: block; width: 100%; max-width: 100%; height: auto; aspect-ratio: 1; background: #111719; }
 .minimap-background { fill: #111719; }
 .minimap-room { fill: #bfc4c2; stroke: #d4e1d8; stroke-width: 1; vector-effect: non-scaling-stroke; }
-.minimap-exit-line { stroke: #818b89; stroke-width: 2; vector-effect: non-scaling-stroke; }
+.minimap-exit-line { stroke-width: 2; vector-effect: non-scaling-stroke; }
+.minimap-exit-open { stroke: #d6dad8; }
+.minimap-exit-closed { stroke: #818b89; }
 .minimap-helmet { fill: #111719; stroke: #111719; stroke-width: .7; }
-.minimap-lock { fill: #e6ece8; stroke: #111719; stroke-width: .5; }
-.minimap-lock path { fill: none; stroke: #e6ece8; stroke-width: .7; }
 .minimap-empty { fill: #718487; font: 10px Consolas, monospace; }
 .legend-exit { display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: #6fa8d4; box-shadow: 0 0 6px #6fa8d4; }
 
