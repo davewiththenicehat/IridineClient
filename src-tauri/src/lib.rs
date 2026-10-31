@@ -36,7 +36,7 @@ struct ActionOutcome {
     success: Option<u32>,
     roll: Option<u32>,
     hit: Option<bool>,
-    attack: Option<String>,
+    action: Option<String>,
     damage: Vec<DamageOutcome>,
     crit: bool,
     caused_bleeding: bool,
@@ -1495,8 +1495,8 @@ fn update_action_outcome(
                 });
             }
         }
+        action.outcome.action = Some(line.trim().to_string());
         if is_combat_action_type(&action.action_type) {
-            action.outcome.attack = Some(line.trim().to_string());
             action.outcome.damage = parse_damage_outcomes(line);
         }
     }
@@ -1537,7 +1537,7 @@ fn ensure_action_for_result(
                 && !is_non_action_command(&pending.command)
         }) {
             let mut action =
-                make_action_record(pending, "Non-combat Action", "noncombat.unclassified");
+                make_action_record(pending, "Unclassified Action", "action.unclassified");
             update_action_outcome(
                 &mut action,
                 line,
@@ -1655,7 +1655,7 @@ fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_res
             parser.preceding_red_stun_message.as_deref(),
         );
         set_action_momentum(action, parser.dual_axes_momentum);
-        if action.outcome.attack.is_some() {
+        if action.outcome.action.is_some() {
             action.skill_ranks = action
                 .character
                 .as_ref()
@@ -4985,7 +4985,7 @@ mod tests {
         assert_eq!(action.outcome.success, Some(5));
         assert_eq!(action.skill_ranks, Some(12));
         assert_eq!(
-            action.outcome.attack.as_deref(),
+            action.outcome.action.as_deref(),
             Some(
                 "[Success: 5, Roll: 43] You pivot smoothly on your back foot, snapping a vicious chop into a soldier in dark green armor with your off-hand boison axe! He suffers a deep puncture to his right thigh. He suffers an abrasion to his left arm."
             )
@@ -5014,6 +5014,11 @@ mod tests {
             Some("a boison axe")
         );
         let serialized_action = serde_json::to_value(action).unwrap();
+        assert_eq!(
+            serialized_action["outcome"]["action"].as_str(),
+            action.outcome.action.as_deref()
+        );
+        assert!(serialized_action["outcome"].get("attack").is_none());
         assert_eq!(serialized_action["skillRanks"], 12);
         assert_eq!(serialized_action["wieldedItems"]["left"], "a boison axe");
         assert!(serialized_action.get("busy").is_none());
@@ -5109,7 +5114,7 @@ mod tests {
         assert!(
             action
                 .outcome
-                .attack
+                .action
                 .as_deref()
                 .unwrap()
                 .contains("A lean man")
@@ -5293,7 +5298,7 @@ mod tests {
             assert!(
                 action
                     .outcome
-                    .attack
+                    .action
                     .as_deref()
                     .unwrap()
                     .starts_with("[Success:")
@@ -5464,6 +5469,19 @@ mod tests {
         assert!(!is_combat_action_type("noncombat.unclassified"));
         assert!(is_noncombat_action_type("noncombat.unclassified"));
 
+        let mut unknown_color_parser = ParserState {
+            active_character: Some("Launrentinus Aelius".to_string()),
+            ..ParserState::default()
+        };
+        assert_eq!(
+            action_result_kind(
+                &mut unknown_color_parser,
+                "<font color=\"#8844AA\">[Success: 18, Roll: 52] An unfamiliar maneuver strikes at a rat.</font>",
+                "[Success: 18, Roll: 52] An unfamiliar maneuver strikes at a rat."
+            ),
+            None
+        );
+
         let combat_parser = Arc::new(Mutex::new(ParserState {
             active_character: Some("Launrentinus Aelius".to_string()),
             ..ParserState::default()
@@ -5515,6 +5533,40 @@ mod tests {
             assert!(parser.active_action.is_none());
         }
 
+        let unknown_combat_parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some("Launrentinus Aelius".to_string()),
+            offensive_colors: BTreeMap::from([(
+                "Launrentinus Aelius".to_string(),
+                "#8844aa".to_string(),
+            )]),
+            ..ParserState::default()
+        }));
+        begin_action_command(
+            &unknown_combat_parser,
+            "command_unknown_attack",
+            "unknown move",
+        )
+        .unwrap();
+        {
+            let mut parser = unknown_combat_parser.lock().unwrap();
+            process_input_chunk(&mut parser, "You will be busy for one more second.\r");
+            process_input_chunk(
+                &mut parser,
+                "<font color=\"#8844AA\">[Success: 18, Roll: 52] An unfamiliar maneuver strikes at a rat, but misses.</font>\r",
+            );
+            let action = parser.active_action.as_ref().unwrap();
+            assert_eq!(action.action_type, "combat.unclassified");
+            assert_eq!(action.outcome.hit, Some(false));
+            assert!(
+                action
+                    .outcome
+                    .action
+                    .as_deref()
+                    .unwrap()
+                    .contains("An unfamiliar maneuver")
+            );
+        }
+
         let noncombat_parser = Arc::new(Mutex::new(ParserState {
             active_character: Some("Launrentinus Aelius".to_string()),
             ..ParserState::default()
@@ -5524,11 +5576,15 @@ mod tests {
             let mut parser = noncombat_parser.lock().unwrap();
             process_input_chunk(&mut parser, "[Success: 67, Roll: 31] You prepare a stew.\r");
             let action = parser.action_updates.last().unwrap();
-            assert_eq!(action.action_type, "noncombat.unclassified");
-            assert_eq!(action.action_name, "Non-combat Action");
+            assert_eq!(action.action_type, "action.unclassified");
+            assert_eq!(action.action_name, "Unclassified Action");
             assert_eq!(action.outcome.success, Some(67));
             assert_eq!(action.outcome.roll, Some(31));
             assert_eq!(action.outcome.hit, None);
+            assert_eq!(
+                action.outcome.action.as_deref(),
+                Some("[Success: 67, Roll: 31] You prepare a stew.")
+            );
         }
 
         let parser = Arc::new(Mutex::new(ParserState {
@@ -5566,7 +5622,7 @@ mod tests {
             assert_eq!(shot.outcome.success, Some(5));
             assert!(
                 shot.outcome
-                    .attack
+                    .action
                     .as_deref()
                     .unwrap()
                     .contains("fire an arrow")
@@ -5581,7 +5637,7 @@ mod tests {
             assert!(
                 !defense_after
                     .outcome
-                    .attack
+                    .action
                     .as_deref()
                     .unwrap()
                     .contains("fire an arrow")

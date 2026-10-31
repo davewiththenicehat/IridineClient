@@ -126,45 +126,54 @@ than copying the character's full skill table.
 ## Action history and outcomes (Phase 4)
 
 The **Tools → Audit / action history → Actions** view separates combat
-offensive, combat defense, and non-combat skill actions in the app's local data
-folder: offensive combat in `combat-offensive.jsonl`, defensive combat in
-`combat-defensive.jsonl`, and non-combat in `noncombat.jsonl`. Action records
-include the character, sent command and ID, classified action type, target,
+offensive, combat defense, and non-combat actions. Unclassified actions appear
+in the matching combat or non-combat tab. Action history files in the app's
+local data folder include `combat-offensive.jsonl` for offensive combat,
+`combat-defensive.jsonl` for defensive combat, and `noncombat.jsonl` for
+records typed `noncombat.*`; `action.unclassified` records use
+`action-history.jsonl`. Action records include the character, sent command and
+ID, classified action type, target,
 parsed success/roll and combat flags, flattened pre-action character fields
 (including wielded items), the latest tracked target captured when the action
 completes, post-action fatigue, related parser events, and busy timing through
 `You are no longer busy.` The `target` field contains the character's tracked
 target. The Actions window displays timestamps in the computer's local time.
 A no-longer-busy response also completes an action when the latest
-parsed character state already says the character is not busy. Combat outcomes
-retain the cleaned complete attack line and any parsed
+parsed character state already says the character is not busy. The `action`
+outcome field stores the cleaned server result text for combat, defense, and
+non-combat actions. Combat records also retain any parsed
 damage descriptions with locations, or an absorption message when no wound
 description is present. Bone breaks are detected from the attack text's crack
 and shattering messages or a parsed fracture damage type. Combat records also
 retain the specific action's rank.
 Room-wide damage messages are not copied into action history. Wound condition
-is tracked separately from the character's `cond` response. Existing
-`action-history.jsonl` records are still loaded for backward
-compatibility and are used for actions that remain unclassified.
+is tracked separately from the character's `cond` response. Unclassified
+combat actions use `combat.unclassified`; unclassified non-combat actions use
+`action.unclassified`.
 For combat, the parser learns the offensive text color from a colored success
 result that begins with `You`, saves it by character in
 `offensive-colors.json`, and restores it to that character's parser state when
 identified. A later colored success result that begins with `You` updates the
 saved color for that character, so changes to the game's offensive color are
 picked up during play. A result using the saved offensive color is classified
-as that character's attack even when its message does not begin with `You`;
-differently colored defensive responses are classified separately. "Defensive"
+as that character's combat action even when its message does not begin with
+`You`; differently colored defensive responses are classified separately.
+"Defensive"
 action records describe enemy attacks made against the player, as seen in the
 player's output; they are not actions initiated by the player. Non-combat
 skill actions are detected from untagged `[Success:` results at the beginning
-of a raw output line. Dual Axes action types are assigned only from distinctive
+of a raw output line. A combat result is detected from the learned offensive
+color, while differently colored results are classified as defense. Unknown
+combat maneuvers remain `combat.unclassified` but are still shown in the
+offensive combat tab. Dual Axes action types are assigned only from distinctive
 server attack text, following the
 [Dual Axes wiki](https://tec-wiki.com/dual-axes/); sent command names and
 aliases are never used to infer an action type. Attacks without a confirmed
 output pattern remain unclassified rather than guessed. In particular,
 Frenzied Hack and Flank Hew remain unclassified until their server output
 patterns are known. The sent command is retained in action history as record
-metadata, but does not influence the detected action type. Distinctive miss
+metadata, but action type is detected from server output, never command input.
+Distinctive miss
 messages are also used to classify moves when their successful-hit wording is
 different; detection uses the maneuver wording and does not depend on which
 axes are equipped.

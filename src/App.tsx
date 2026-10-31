@@ -91,7 +91,7 @@ type ActionRecord = {
     success: number | null;
     roll: number | null;
     hit: boolean | null;
-    attack: string | null;
+    action: string | null;
     damage: { damage: string; location: string | null }[];
     crit: boolean;
     causedBleeding: boolean;
@@ -2173,7 +2173,7 @@ function mergeActionRecords(existing: ActionRecord[], incoming: ActionRecord[]) 
   return [...records.values()].sort((a, b) => a.sentAtMs - b.sentAtMs).slice(-2000);
 }
 
-type ActionHistoryTab = "combat-offensive" | "combat-defense" | "noncombat" | "unclassified";
+type ActionHistoryTab = "combat-offensive" | "combat-defense" | "noncombat";
 type ActionHistorySort = "date" | "character" | "actionType";
 type ActionHistoryBooleanFilter = "any" | "true" | "false";
 type ActionHistorySuccessComparison = "" | "greaterThanOrEqual" | "lessThanOrEqual";
@@ -2185,13 +2185,10 @@ function getActionHistoryTab(record: ActionRecord): ActionHistoryTab {
   if (record.actionType.startsWith("combat.") || record.actionType.startsWith("dual_axes.")) {
     return "combat-offensive";
   }
-  if (record.actionType.startsWith("noncombat.")) {
+  if (record.actionType.startsWith("noncombat.") || record.actionType === "action.unclassified") {
     return "noncombat";
   }
-  if (record.actionType === "action.unclassified" || record.actionType.endsWith(".unclassified")) {
-    return "unclassified";
-  }
-  return "unclassified";
+  return "noncombat";
 }
 
 function matchesBooleanFilter(value: boolean | null, filter: ActionHistoryBooleanFilter) {
@@ -2214,7 +2211,7 @@ function ActionHistoryWindow() {
   const [filterHit, setFilterHit] = useState<ActionHistoryBooleanFilter>("any");
   const [filterSuccessComparison, setFilterSuccessComparison] = useState<ActionHistorySuccessComparison>("");
   const [filterSuccessValue, setFilterSuccessValue] = useState("");
-  const [filterAttack, setFilterAttack] = useState("");
+  const [filterAction, setFilterAction] = useState("");
   const [filterDamage, setFilterDamage] = useState<ActionHistoryBooleanFilter>("any");
   const [filterCrit, setFilterCrit] = useState<ActionHistoryBooleanFilter>("any");
   const [filterBleeding, setFilterBleeding] = useState<ActionHistoryBooleanFilter>("any");
@@ -2225,7 +2222,6 @@ function ActionHistoryWindow() {
     { id: "combat-offensive", label: "Combat Offensive" },
     { id: "combat-defense", label: "Combat Defense" },
     { id: "noncombat", label: "Non-combat" },
-    { id: "unclassified", label: "Unclassified" },
   ];
   const actionTypes = [...new Set(records.map((record) => record.actionType))].sort((a, b) => a.localeCompare(b));
   const filteredRecords = records.filter((record) => {
@@ -2241,7 +2237,7 @@ function ActionHistoryWindow() {
       if (filterSuccessComparison === "greaterThanOrEqual" && success < threshold) return false;
       if (filterSuccessComparison === "lessThanOrEqual" && success > threshold) return false;
     }
-    if (filterAttack && !record.outcome.attack?.toLowerCase().includes(filterAttack.trim().toLowerCase())) return false;
+    if (filterAction && !record.outcome.action?.toLowerCase().includes(filterAction.trim().toLowerCase())) return false;
     if (!matchesBooleanFilter(record.outcome.damage.length > 0, filterDamage)) return false;
     if (!matchesBooleanFilter(record.outcome.crit, filterCrit)
       || !matchesBooleanFilter(record.outcome.causedBleeding, filterBleeding)
@@ -2415,9 +2411,9 @@ function ActionHistoryWindow() {
                 />
               </label>
             )}
-            <label className="action-history-control action-history-attack-filter">
-              <span>Attack text</span>
-              <input type="search" value={filterAttack} onChange={(event) => setFilterAttack(event.target.value)} placeholder="Contains..." />
+            <label className="action-history-control action-history-action-filter">
+              <span>Action text</span>
+              <input type="search" value={filterAction} onChange={(event) => setFilterAction(event.target.value)} placeholder="Contains..." />
             </label>
             {booleanFilterSelect("Damage", filterDamage, setFilterDamage)}
             {booleanFilterSelect("Crit", filterCrit, setFilterCrit)}
@@ -2455,7 +2451,7 @@ function ActionHistoryWindow() {
               {record.outcome.triggeredCo && <span>Cunning Opportunist</span>}
               {record.outcome.brokeBone && <span>Bone break</span>}
             </div>
-            {record.outcome.attack && <p className="action-attack">{record.outcome.attack}</p>}
+            {record.outcome.action && <p className="action-text">{record.outcome.action}</p>}
             {record.outcome.damage.map((damage, index) => (
               <div className="action-damage" key={`${record.id}-damage-${index}`}>
                 {damage.damage}{damage.location && <> · {damage.location}</>}
