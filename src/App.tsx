@@ -84,9 +84,9 @@ type ActionRecord = {
   satiation: string | null;
   stance: string | null;
   stunned: boolean | null;
-  target: string | null;
+  target?: string | null;
   wieldedItems: Record<string, string>;
-  fatigueAfter: number | null;
+  fatigueAfter?: number | null;
   outcome: {
     success: number | null;
     roll: number | null;
@@ -94,10 +94,10 @@ type ActionRecord = {
     action: string | null;
     damage: { damage: string; location: string | null }[];
     crit: boolean;
-    causedBleeding: boolean;
+    causedBleeding?: boolean | null;
     causedStun: boolean;
     causedKnockdown: boolean;
-    triggeredCo: boolean;
+    triggeredCo?: boolean | null;
     brokeBone: boolean;
   };
   events: string[];
@@ -2207,7 +2207,12 @@ function ActionHistoryWindow() {
   const [sortDirection, setSortDirection] = useState<"newest" | "oldest">("newest");
   const [filterStartDate, setFilterStartDate] = useState("");
   const [filterEndDate, setFilterEndDate] = useState("");
-  const [filterActionType, setFilterActionType] = useState("");
+  const [filterActionTypeByTab, setFilterActionTypeByTab] = useState<Record<ActionHistoryTab, string>>({
+    "combat-offensive": "",
+    "combat-defense": "",
+    noncombat: "",
+  });
+  const filterActionType = filterActionTypeByTab[activeTab];
   const [filterHit, setFilterHit] = useState<ActionHistoryBooleanFilter>("any");
   const [filterSuccessComparison, setFilterSuccessComparison] = useState<ActionHistorySuccessComparison>("");
   const [filterSuccessValue, setFilterSuccessValue] = useState("");
@@ -2218,12 +2223,17 @@ function ActionHistoryWindow() {
   const [filterStun, setFilterStun] = useState<ActionHistoryBooleanFilter>("any");
   const [filterTriggeredCo, setFilterTriggeredCo] = useState<ActionHistoryBooleanFilter>("any");
   const [filterBrokeBone, setFilterBrokeBone] = useState<ActionHistoryBooleanFilter>("any");
+  const [filterPlayerStunned, setFilterPlayerStunned] = useState<ActionHistoryBooleanFilter>("any");
   const tabs: { id: ActionHistoryTab; label: string }[] = [
     { id: "combat-offensive", label: "Combat Offensive" },
     { id: "combat-defense", label: "Combat Defense" },
     { id: "noncombat", label: "Non-combat" },
   ];
-  const actionTypes = [...new Set(records.map((record) => record.actionType))].sort((a, b) => a.localeCompare(b));
+  const actionTypes = [...new Set(
+    records
+      .filter((record) => getActionHistoryTab(record) === activeTab)
+      .map((record) => record.actionType),
+  )].sort((a, b) => a.localeCompare(b));
   const filteredRecords = records.filter((record) => {
     if (getActionHistoryTab(record) !== activeTab) return false;
     if (filterStartDate && record.sentAtMs < new Date(`${filterStartDate}T00:00:00`).getTime()) return false;
@@ -2240,10 +2250,14 @@ function ActionHistoryWindow() {
     if (filterAction && !record.outcome.action?.toLowerCase().includes(filterAction.trim().toLowerCase())) return false;
     if (!matchesBooleanFilter(record.outcome.damage.length > 0, filterDamage)) return false;
     if (!matchesBooleanFilter(record.outcome.crit, filterCrit)
-      || !matchesBooleanFilter(record.outcome.causedBleeding, filterBleeding)
       || !matchesBooleanFilter(record.outcome.causedStun, filterStun)
-      || !matchesBooleanFilter(record.outcome.triggeredCo, filterTriggeredCo)
       || !matchesBooleanFilter(record.outcome.brokeBone, filterBrokeBone)) return false;
+    if (activeTab === "combat-defense") {
+      if (!matchesBooleanFilter(record.stunned, filterPlayerStunned)) return false;
+    } else if (!matchesBooleanFilter(record.outcome.causedBleeding ?? null, filterBleeding)
+      || !matchesBooleanFilter(record.outcome.triggeredCo ?? null, filterTriggeredCo)) {
+      return false;
+    }
     return true;
   });
   const visibleRecords = [...filteredRecords].sort((a, b) => {
@@ -2381,7 +2395,13 @@ function ActionHistoryWindow() {
             </label>
             <label className="action-history-control">
               <span>Action type</span>
-              <select value={filterActionType} onChange={(event) => setFilterActionType(event.target.value)}>
+              <select
+                value={filterActionType}
+                onChange={(event) => setFilterActionTypeByTab((current) => ({
+                  ...current,
+                  [activeTab]: event.target.value,
+                }))}
+              >
                 <option value="">Any</option>
                 {actionTypes.map((actionType) => <option key={actionType} value={actionType}>{actionType}</option>)}
               </select>
@@ -2417,9 +2437,11 @@ function ActionHistoryWindow() {
             </label>
             {booleanFilterSelect("Damage", filterDamage, setFilterDamage)}
             {booleanFilterSelect("Crit", filterCrit, setFilterCrit)}
-            {booleanFilterSelect("Caused bleeding", filterBleeding, setFilterBleeding)}
+            {activeTab === "combat-defense"
+              ? booleanFilterSelect("Player stunned", filterPlayerStunned, setFilterPlayerStunned)
+              : booleanFilterSelect("Caused bleeding", filterBleeding, setFilterBleeding)}
             {booleanFilterSelect("Caused stun", filterStun, setFilterStun)}
-            {booleanFilterSelect("Triggered CO", filterTriggeredCo, setFilterTriggeredCo)}
+            {activeTab !== "combat-defense" && booleanFilterSelect("Triggered CO", filterTriggeredCo, setFilterTriggeredCo)}
             {booleanFilterSelect("Broke bone", filterBrokeBone, setFilterBrokeBone)}
           </div>
         )}
@@ -2447,6 +2469,7 @@ function ActionHistoryWindow() {
               {record.outcome.crit && <span>Critical</span>}
               {record.outcome.causedBleeding && <span>Bleeding</span>}
               {record.outcome.causedStun && <span>Stun</span>}
+              {record.actionType === "combat.defense" && record.stunned && <span>Player stunned</span>}
               {record.outcome.causedKnockdown && <span>Knockdown</span>}
               {record.outcome.triggeredCo && <span>Cunning Opportunist</span>}
               {record.outcome.brokeBone && <span>Bone break</span>}

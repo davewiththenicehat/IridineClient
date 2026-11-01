@@ -39,10 +39,12 @@ struct ActionOutcome {
     action: Option<String>,
     damage: Vec<DamageOutcome>,
     crit: bool,
-    caused_bleeding: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    caused_bleeding: Option<bool>,
     caused_stun: bool,
     caused_knockdown: bool,
-    triggered_co: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    triggered_co: Option<bool>,
     broke_bone: bool,
 }
 
@@ -66,14 +68,14 @@ struct ActionRecord {
     busy_started_at_ms: Option<i64>,
     busy_ended_at_ms: Option<i64>,
     busy_duration_ms: Option<i64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     post_attack_momentum: Option<u8>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     skill_ranks: Option<u32>,
     outcome: ActionOutcome,
     #[serde(flatten)]
     state_before: ActionStateSnapshot,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     fatigue_after: Option<u8>,
     events: Vec<String>,
     status: String,
@@ -93,6 +95,7 @@ struct ActionStateSnapshot {
     satiation: Option<String>,
     stance: Option<String>,
     stunned: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     target: Option<String>,
     wielded_items: BTreeMap<String, String>,
 }
@@ -212,6 +215,7 @@ struct ParserState {
     offensive_colors: BTreeMap<String, String>,
     dual_axes_momentum: Option<u8>,
     preceding_red_stun_message: Option<String>,
+    preceding_player_stun_recovery: bool,
 }
 
 #[derive(Deserialize)]
@@ -1165,6 +1169,12 @@ fn make_action_record(
     action_name: &str,
     action_type: &str,
 ) -> ActionRecord {
+    let is_defense = is_combat_defense_action_type(action_type);
+    let mut outcome = ActionOutcome::default();
+    if !is_defense {
+        outcome.caused_bleeding = Some(false);
+        outcome.triggered_co = Some(false);
+    }
     ActionRecord {
         id: format!("action_{}", pending.command_id),
         command_id: pending.command_id,
@@ -1178,7 +1188,7 @@ fn make_action_record(
         busy_duration_ms: None,
         post_attack_momentum: None,
         skill_ranks: None,
-        outcome: ActionOutcome::default(),
+        outcome,
         state_before: pending.state_before,
         fatigue_after: None,
         events: vec!["command.sent".to_string()],
@@ -1433,6 +1443,13 @@ fn red_stun_message(source_line: &str, line: &str) -> Option<String> {
     has_stun_phrase.then(|| line.trim().to_string())
 }
 
+fn is_player_stun_recovery_message(source_line: &str, line: &str) -> bool {
+    html_font_color(source_line).as_deref() == Some("#e12000")
+        && line
+            .trim()
+            .eq_ignore_ascii_case("You are no longer stunned.")
+}
+
 fn indicates_bone_break(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
     let break_phrases = [
@@ -1487,9 +1504,16 @@ fn update_action_outcome(
                 && action.action_type != "action.unclassified"
             {
                 action.outcome.hit = Some(if action.action_type == "combat.defense" {
-                    !(lower.contains(" but fail")
-                        || lower.contains(" pass over your head")
-                        || lower.contains(" passes over your head"))
+                    ![
+                        " miss ",
+                        " misses ",
+                        " but miss",
+                        " but fail",
+                        " pass over your head",
+                        " passes over your head",
+                    ]
+                    .iter()
+                    .any(|phrase| lower.contains(phrase))
                 } else {
                     !(lower.contains(" but miss") || lower.contains(" but misses"))
                 });
@@ -1501,7 +1525,9 @@ fn update_action_outcome(
         }
     }
     action.outcome.crit |= lower.contains("critical hit");
-    action.outcome.caused_bleeding |= lower.contains("bleed");
+    if let Some(caused_bleeding) = action.outcome.caused_bleeding.as_mut() {
+        *caused_bleeding |= lower.contains("bleed");
+    }
     if is_result_line {
         action.outcome.caused_stun = action.action_type != "combat.defense"
             && is_combat_action_type(&action.action_type)
@@ -1518,7 +1544,9 @@ fn update_action_outcome(
     action.outcome.caused_knockdown |= lower.contains("knock")
         || lower.contains("knocks it sprawling")
         || lower.contains("to the ground");
-    action.outcome.triggered_co |= is_cunning_opportunist_trigger(line);
+    if let Some(triggered_co) = action.outcome.triggered_co.as_mut() {
+        *triggered_co |= is_cunning_opportunist_trigger(line);
+    }
     action.outcome.broke_bone |= is_result_line && indicates_bone_break(line);
 }
 
@@ -1562,13 +1590,14 @@ fn ensure_action_for_result(
             state_before: action_state_snapshot(parser),
         };
         let mut action = make_action_record(pending, "Defensive Action", "combat.defense");
-        set_action_momentum(&mut action, parser.dual_axes_momentum);
+        action.state_before.target = None;
         update_action_outcome(
             &mut action,
             line,
             true,
             parser.preceding_red_stun_message.as_deref(),
         );
+        action.outcome.caused_stun = parser.preceding_player_stun_recovery;
         action.status = "completed".to_string();
         parser.action_updates.push(action);
         return Some(result_kind);
@@ -2222,9 +2251,11 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
     let line = clean_game_line(source_line);
     if line.is_empty() {
         parser.preceding_red_stun_message = None;
+        parser.preceding_player_stun_recovery = false;
         return;
     }
     let current_red_stun_message = red_stun_message(source_line, &line);
+    let current_player_stun_recovery = is_player_stun_recovery_message(source_line, &line);
     let lower = line.to_lowercase();
     let now = Local::now().timestamp_millis();
     ensure_action_for_busy_start(parser, &line, now);
@@ -2995,6 +3026,7 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
         }
     }
     parser.preceding_red_stun_message = current_red_stun_message;
+    parser.preceding_player_stun_recovery = current_player_stun_recovery;
 }
 
 fn infer_combat_target(line: &str) -> Option<String> {
@@ -4777,7 +4809,7 @@ mod tests {
         assert_eq!(action.outcome.success, Some(72));
         assert_eq!(action.outcome.roll, Some(41));
         assert_eq!(action.outcome.hit, Some(true));
-        assert!(action.outcome.triggered_co);
+        assert_eq!(action.outcome.triggered_co, Some(true));
         assert!(action.busy_started_at_ms.is_some());
         assert!(action.busy_ended_at_ms.is_some());
         assert_eq!(
@@ -5099,9 +5131,15 @@ mod tests {
             CharacterState {
                 name: character_name.to_string(),
                 offensive_color: Some("#00cd20".to_string()),
+                target: Some("attacker".to_string()),
                 ..CharacterState::default()
             },
         );
+        process_input_chunk(
+            &mut parser,
+            "</font><font color=\"#e12000\">   YOU ARE STUNNED!</font>\r",
+        );
+        assert_eq!(parser.characters[character_name].stunned, Some(true));
         let attack = "<font color=\"#FFD700\">[Success: 95, roll: 36] A lean man tries to head butt you, but fails. You duck, allowing a lean man's attack to pass over your head.</font>";
         process_input_chunk(&mut parser, &format!("{attack}\r"));
 
@@ -5111,6 +5149,10 @@ mod tests {
         assert_eq!(action.outcome.success, Some(95));
         assert_eq!(action.outcome.roll, Some(36));
         assert_eq!(action.outcome.hit, Some(false));
+        assert_eq!(action.state_before.stunned, Some(true));
+        assert_eq!(action.outcome.caused_bleeding, None);
+        assert_eq!(action.outcome.triggered_co, None);
+        assert_eq!(action.state_before.target, None);
         assert!(
             action
                 .outcome
@@ -5119,6 +5161,33 @@ mod tests {
                 .unwrap()
                 .contains("A lean man")
         );
+        let serialized = serde_json::to_value(action).unwrap();
+        assert!(serialized.get("fatigueAfter").is_none());
+        assert!(serialized.get("postAttackMomentum").is_none());
+        assert!(serialized.get("skillRanks").is_none());
+        assert!(serialized.get("target").is_none());
+        assert!(serialized["outcome"].get("causedBleeding").is_none());
+        assert!(serialized["outcome"].get("triggeredCo").is_none());
+        assert_eq!(serialized["stunned"], true);
+
+        let missed_attack = "<font color=\"#FFD700\">[Success: 95, roll: 36] A lean man misses you with a head butt.</font>";
+        process_input_chunk(&mut parser, &format!("{missed_attack}\r"));
+        let missed_action = parser.action_updates.last().unwrap();
+        assert_eq!(missed_action.outcome.hit, Some(false));
+
+        let recovery = "</font><font color=\"#e12000\">   You are no longer stunned.</font>";
+        assert!(is_player_stun_recovery_message(
+            recovery,
+            &clean_game_line(recovery)
+        ));
+        process_input_chunk(&mut parser, &format!("{recovery}\r"));
+        assert_eq!(parser.characters[character_name].stunned, Some(false));
+        let attack_after_recovery =
+            "<font color=\"#FFD700\">[Success: 95, roll: 36] A lean man strikes at you.</font>";
+        process_input_chunk(&mut parser, &format!("{attack_after_recovery}\r"));
+        let caused_stun_action = parser.action_updates.last().unwrap();
+        assert_eq!(caused_stun_action.action_type, "combat.defense");
+        assert!(caused_stun_action.outcome.caused_stun);
     }
 
     #[test]

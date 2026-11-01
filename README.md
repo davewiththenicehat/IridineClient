@@ -132,7 +132,7 @@ local data folder include `combat-offensive.jsonl` for offensive combat,
 `combat-defensive.jsonl` for defensive combat, and `noncombat.jsonl` for
 records typed `noncombat.*`; `action.unclassified` records use
 `action-history.jsonl`. Action records include the character, sent command and
-ID, classified action type, target,
+ID, classified action type, target when applicable,
 parsed success/roll and combat flags, flattened pre-action character fields
 (including wielded items), the latest tracked target captured when the action
 completes, post-action fatigue, related parser events, and busy timing through
@@ -143,7 +143,7 @@ parsed character state already says the character is not busy. The `action`
 outcome field stores the cleaned server result text for combat, defense, and
 non-combat actions. Combat records also retain any parsed
 damage descriptions with locations, or an absorption message when no wound
-description is present. Bone breaks are detected from the attack text's crack
+description is present. Bone breaks are detected from the combat text's crack
 and shattering messages or a parsed fracture damage type. Combat records also
 retain the specific action's rank.
 Room-wide damage messages are not copied into action history. Wound condition
@@ -177,6 +177,14 @@ Distinctive miss
 messages are also used to classify moves when their successful-hit wording is
 different; detection uses the maneuver wording and does not depend on which
 axes are equipped.
+Defensive records use `hit` to indicate whether the enemy's attack connected.
+The player's stunned state is captured from the player's stun and recovery
+messages; `causedStun` is set when the red “You are no longer stunned.” message
+immediately precedes a defensive result. Defensive records omit target,
+fatigue-after, skill-rank, momentum, bleeding, and Cunning Opportunist fields.
+Action-type filter choices and category-specific filters are scoped to the
+selected history tab; Combat Defense omits the bleeding and Cunning Opportunist
+filters.
 Room data is not collected yet; when added, its history will use `rooms.jsonl`.
 
 State is tracked separately for each character identified by a `stats`
