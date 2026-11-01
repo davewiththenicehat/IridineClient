@@ -143,13 +143,20 @@ parsed character state already says the character is not busy. The `action`
 outcome field stores the cleaned server result text for combat, defense, and
 non-combat actions. Combat records also retain any parsed
 damage descriptions with locations, or an absorption message when no wound
-description is present. Bone breaks are detected from the combat text's crack
-and shattering messages or a parsed fracture damage type. Combat records also
+description is present. Bone breaks are detected only from the combat text's crack
+and shattering messages; a fracture damage description is not a bone break. Combat records also
 retain the specific action's rank.
 Room-wide damage messages are not copied into action history. Wound condition
 is tracked separately from the character's `cond` response. Unclassified
 combat actions use `combat.unclassified`; unclassified non-combat actions use
 `action.unclassified`.
+
+**Action creation rule:** an action is created ONLY when the server stream
+contains the pattern `\[Success: \d+, Roll: \d+\]`. A command sent by the
+player never creates an action, and neither do busy/no-longer-busy messages.
+Commands and busy messages only attach to an action that a success line has
+already created.
+
 For combat, the parser learns the offensive text color from a colored success
 result that begins with `You`, saves it by character in
 `offensive-colors.json`, and restores it to that character's parser state when

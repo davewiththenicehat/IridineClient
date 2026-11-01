@@ -1129,41 +1129,6 @@ fn classify_action_output(line: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-fn is_non_action_command(command: &str) -> bool {
-    let alias = command
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    matches!(
-        alias.as_str(),
-        "l" | "look"
-            | "stats"
-            | "cond"
-            | "condition"
-            | "skills"
-            | "iw"
-            | "ih"
-            | "inhand"
-            | "get"
-            | "take"
-            | "put"
-            | "wield"
-            | "unwield"
-            | "pos"
-            | "inventory"
-            | "inv"
-            | "i"
-            | "who"
-            | "where"
-            | "map"
-            | "help"
-            | "say"
-            | "tell"
-            | "whisper"
-    )
-}
-
 fn make_action_record(
     pending: PendingCommand,
     action_name: &str,
@@ -1223,32 +1188,18 @@ fn begin_action_command(
 }
 
 fn parse_success_result(line: &str) -> Option<(u32, Option<u32>)> {
+    // Matches \[Success: \d+, Roll: \d+\]; both numbers are required.
     let start = line.find("[Success:")?;
     let end = line[start..].find(']')? + start;
     let fields = line[start + "[Success:".len()..end].trim();
-    let (success_text, roll_text) = fields
-        .split_once(',')
-        .map(|(success, roll)| (success.trim(), Some(roll.trim())))
-        .unwrap_or((fields, None));
-    let success = success_text
-        .parse::<u32>()
-        .ok()
-        .filter(|value| (1..=100).contains(value))?;
-    let roll = roll_text
-        .map(|value| {
-            let (label, value) = value.split_once(':')?;
-            label
-                .trim()
-                .eq_ignore_ascii_case("roll")
-                .then(|| value.trim().parse::<u32>().ok())
-                .flatten()
-        })
-        .flatten()
-        .filter(|value| (1..=100).contains(value));
-    if roll_text.is_some() && roll.is_none() {
+    let (success_text, roll_text) = fields.split_once(',')?;
+    let success = success_text.trim().parse::<u32>().ok()?;
+    let (label, value) = roll_text.split_once(':')?;
+    if !label.trim().eq_ignore_ascii_case("roll") {
         return None;
     }
-    Some((success, roll))
+    let roll = value.trim().parse::<u32>().ok()?;
+    Some((success, Some(roll)))
 }
 
 fn html_color_at_success(line: &str) -> Option<String> {
@@ -1475,11 +1426,7 @@ fn indicates_bone_break(line: &str) -> bool {
                 .map_or(true, |character| !character.is_ascii_alphabetic())
         })
     });
-    break_phrases.iter().any(|phrase| lower.contains(phrase))
-        || shatters_pronoun
-        || parse_damage_outcomes(line)
-            .iter()
-            .any(|outcome| outcome.damage.eq_ignore_ascii_case("fracture"))
+    break_phrases.iter().any(|phrase| lower.contains(phrase)) || shatters_pronoun
 }
 
 fn update_action_outcome(
@@ -1560,10 +1507,11 @@ fn ensure_action_for_result(
         return None;
     };
     if result_kind == "noncombat" {
-        if let Some(pending) = parser.pending_command.clone().filter(|pending| {
-            timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
-                && !is_non_action_command(&pending.command)
-        }) {
+        if let Some(pending) = parser
+            .pending_command
+            .clone()
+            .filter(|pending| timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000)
+        {
             let mut action =
                 make_action_record(pending, "Unclassified Action", "action.unclassified");
             update_action_outcome(
@@ -1605,10 +1553,10 @@ fn ensure_action_for_result(
     let classified = (result_kind == "combat.offense")
         .then(|| classify_action_output(line))
         .flatten();
-    let pending = parser.pending_command.clone().filter(|pending| {
-        timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
-            && !is_non_action_command(&pending.command)
-    });
+    let pending = parser
+        .pending_command
+        .clone()
+        .filter(|pending| timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000);
     if let Some(action) = parser.active_action.as_mut() {
         if pending
             .as_ref()
@@ -1645,28 +1593,6 @@ fn ensure_action_for_result(
         }
     }
     Some(result_kind)
-}
-
-fn ensure_action_for_busy_start(parser: &mut ParserState, line: &str, timestamp_ms: i64) {
-    let lower = line.to_lowercase();
-    let starts_busy = lower.contains("you will be busy for")
-        || lower.contains("you are busy for")
-        || lower.contains("you will be busy");
-    if !starts_busy || parser.active_action.is_some() {
-        return;
-    }
-    if let Some(pending) = parser.pending_command.clone() {
-        if timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
-            && !is_non_action_command(&pending.command)
-        {
-            let mut action =
-                make_action_record(pending, "Unclassified Action", "action.unclassified");
-            set_action_momentum(&mut action, parser.dual_axes_momentum);
-            action.status = "busy".to_string();
-            parser.action_updates.push(action.clone());
-            parser.active_action = Some(action);
-        }
-    }
 }
 
 fn update_active_action_line(parser: &mut ParserState, parsed_line: &str, is_result_line: bool) {
@@ -1791,21 +1717,6 @@ fn push_parser_event(
     data: serde_json::Value,
 ) -> ParserEvent {
     let timestamp_ms = Local::now().timestamp_millis();
-    if event_type == "character.busy.started" && parser.active_action.is_none() {
-        if let Some(pending) = parser.pending_command.clone() {
-            if timestamp_ms.saturating_sub(pending.sent_at_ms) <= 60_000
-                && !is_non_action_command(&pending.command)
-            {
-                let mut action =
-                    make_action_record(pending, "Unclassified Action", "action.unclassified");
-                set_action_momentum(&mut action, parser.dual_axes_momentum);
-                action.busy_started_at_ms = Some(timestamp_ms);
-                action.status = "busy".to_string();
-                parser.action_updates.push(action.clone());
-                parser.active_action = Some(action);
-            }
-        }
-    }
     let action_state_after =
         (event_type == "character.busy.ended").then(|| action_state_snapshot(parser));
     let event = ParserEvent {
@@ -2258,7 +2169,6 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
     let current_player_stun_recovery = is_player_stun_recovery_message(source_line, &line);
     let lower = line.to_lowercase();
     let now = Local::now().timestamp_millis();
-    ensure_action_for_busy_start(parser, &line, now);
     let action_result = if line.starts_with("[Success:") {
         ensure_action_for_result(parser, source_line, &line, now)
     } else {
@@ -5077,13 +4987,13 @@ mod tests {
             "A blow shattering her elbow!",
             "A blow shattering him!",
             "The shoulder joint shatters bones.",
-            "He suffers a fracture to his hand.",
         ] {
             assert!(
                 indicates_bone_break(example),
                 "expected bone-break indicator in: {example}"
             );
         }
+        assert!(!indicates_bone_break("He suffers a fracture to his hand."));
         assert!(!indicates_bone_break(
             "A painful blow leaves a broken bone-shaped weapon on the ground."
         ));
@@ -5679,7 +5589,7 @@ mod tests {
                 .unwrap()
                 .clone();
             assert_eq!(defense.outcome.success, Some(95));
-            assert!(parser.active_action.as_ref().unwrap().command_id == "command_shot");
+            assert!(parser.active_action.is_none());
 
             process_input_chunk(
                 &mut parser,
