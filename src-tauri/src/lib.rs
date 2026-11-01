@@ -1388,10 +1388,9 @@ fn red_stun_message(source_line: &str, line: &str) -> Option<String> {
         return None;
     }
     let lower = line.to_ascii_lowercase();
-    let has_stun_phrase = [" has been stunned!", " is now stunned!", " is stunned!"]
-        .iter()
-        .any(|phrase| lower.contains(phrase));
-    has_stun_phrase.then(|| line.trim().to_string())
+    lower
+        .contains(" is stunned!")
+        .then(|| line.trim().to_string())
 }
 
 fn is_player_stun_recovery_message(source_line: &str, line: &str) -> bool {
@@ -2944,38 +2943,54 @@ fn infer_combat_target(line: &str) -> Option<String> {
         .split_once(']')
         .map(|(_, action)| action.trim())
         .unwrap_or(line);
-    if !action.to_lowercase().contains("you ") {
+    let lower = action.to_ascii_lowercase();
+    if !lower.contains("you ") {
         return None;
     }
-    let lower = action.to_lowercase();
-    let (start, delimiters) = if let Some(start) = lower.find(" into ") {
-        (
-            start + 6,
-            [" with ", " before ", " but ", "!", ".", ","].as_slice(),
-        )
-    } else if let Some(start) = lower.find(" at ") {
-        (
-            start + 4,
-            [" with ", " before ", " but ", "!", ".", ","].as_slice(),
-        )
-    } else {
-        return None;
-    };
-    let remainder = &action[start..];
-    let remainder_lower = &lower[start..];
-    let end = delimiters
-        .iter()
-        .filter_map(|delimiter| remainder_lower.find(delimiter))
-        .min()
-        .unwrap_or(remainder.len());
+    // The target is named in the opening sentence; later sentences describe
+    // follow-up strikes and wounds and name body parts or other things.
+    let sentence_end = action.find('!').unwrap_or(action.len());
+    let sentence = &action[..sentence_end];
+    let sentence_lower = &lower[..sentence_end];
+    let start = [
+        " into ", " at ", " toward ", " across ", " inside ", " kick ",
+    ]
+    .iter()
+    .filter_map(|marker| {
+        sentence_lower
+            .find(marker)
+            .map(|index| index + marker.len())
+    })
+    .min()?;
+    let remainder = &sentence[start..];
+    let remainder_lower = &sentence_lower[start..];
+    let end = [
+        " with ", " before ", " but ", " and ", " while ", " in the ", ",", ".", "'s",
+    ]
+    .iter()
+    .filter_map(|delimiter| remainder_lower.find(delimiter))
+    .min()
+    .unwrap_or(remainder.len());
     let target = remainder[..end].trim();
+    // "into a rotating chop at a <target>" and "the head of a <target>" name the
+    // technique or a body part first; the target follows the last such marker.
+    let target_lower = target.to_ascii_lowercase();
+    let target = [
+        " at ", " toward ", " into ", " across ", " inside ", " of a ", " of an ", " of the ",
+    ]
+    .iter()
+    .filter_map(|marker| target_lower.rfind(marker).map(|index| index + marker.len()))
+    .max()
+    .map_or(target, |index| target[index..].trim());
     let target = target
         .strip_prefix("a ")
         .or_else(|| target.strip_prefix("an "))
         .or_else(|| target.strip_prefix("the "))
         .unwrap_or(target)
         .trim();
-    (!target.is_empty()).then(|| target.to_string())
+    let target_lower = target.to_ascii_lowercase();
+    (!target.is_empty() && target_lower != "you" && !target_lower.starts_with("your "))
+        .then(|| target.to_string())
 }
 
 fn update_target(
@@ -4765,6 +4780,25 @@ mod tests {
     }
 
     #[test]
+    fn infers_the_attacked_target_from_the_opening_sentence() {
+        for (attack, expected) in [
+            ("[Success: 8, Roll: 39] You step inside a rotting recruit's guard with a hacking strike from your boison axe! He suffers a severe cut to his head. Following the axe impact, you snap your forehead forward into a rotting recruit! He suffers a ugly bruise to his head. a rotting recruit stumbles backward, momentarily dazed!", "rotting recruit"),
+            ("[Success: 5, Roll: 57] You step in and swing your boison axe in a sudden, erratic arc toward a ruffian with a scarred forehead! He suffers a gaping wound to his right thigh.", "ruffian"),
+            ("[Success: 5, Roll: 100] You sweep your bone axe in a low, wide cleaving arc across a reeking recruit, rotating smoothly into your follow-through!", "reeking recruit"),
+            ("[Success: 5, Roll: 89] You kick a huge reeking recruit in the legs! Your toe strikes precisely at the joint and a huge reeking recruit crumples down in pain!", "huge reeking recruit"),
+            ("[Success: 5, Roll: 59] Putting your weight behind the heavy wedge of your boison axe, you drive a heavy sundering chop into a decomposed old soldier's defenses!", "decomposed old soldier"),
+            ("[Success: 11, Roll: 10] You swing your boison axe into a rotating chop at a slimy old soldier, but miss.", "slimy old soldier"),
+            ("[Success: 5, Roll: 71] You raise both your boison axe and finely crafted black walnut-hafted axe with a boar jawbone blade overhead and bring them down like twin fangs toward a decaying recruit!", "decaying recruit"),
+        ] {
+            assert_eq!(infer_combat_target(attack).as_deref(), Some(expected), "{attack}");
+        }
+        assert_eq!(
+            infer_combat_target("[Success: 53, Roll: 77] You take up a menacing, rhythmic harrower's guard, weaving your paired axes in tight, measured arcs."),
+            None
+        );
+    }
+
+    #[test]
     fn records_stun_when_the_immediately_preceding_red_message_contains_action_target() {
         fn caused_stun(
             stun_line: Option<&str>,
@@ -4857,6 +4891,40 @@ mod tests {
             Some("massive aralex")
         ));
         assert!(!caused_stun(Some(stun), None, targetless_hit, None));
+
+        let ruffian_stun = "   </font><font color=\"#e12000\">   A ruffian with a scarred forehead is stunned!</font>";
+        let toward_hit = "</font><font color=\"#228B22\">[Success: 5, Roll: 57] You step in and swing your boison axe in a sudden, erratic arc toward a ruffian with a scarred forehead! He suffers a gaping wound to his right thigh. You whip the heavy poll of your finely crafted black walnut-hafted axe with a boar jawbone blade around on the follow-through!</font>";
+        assert!(caused_stun(
+            Some(ruffian_stun),
+            None,
+            toward_hit,
+            Some("your legs")
+        ));
+        let rogue_stun = "   </font><font color=\"#e12000\">   A scarred rogue is stunned!</font>";
+        let guard_hit = "</font><font color=\"#228B22\">[Success: 5, Roll: 61] You step inside a scarred rogue's guard with a hacking strike from your boison axe! He suffers a devastating cut to his left shoulder.</font></font>";
+        assert!(caused_stun(
+            Some(rogue_stun),
+            None,
+            guard_hit,
+            Some("horizontal")
+        ));
+        let other_rogue_stun =
+            "   </font><font color=\"#e12000\">   A rogue is stunned!</font>";
+        assert!(!caused_stun(
+            Some(other_rogue_stun),
+            None,
+            guard_hit,
+            Some("scarred rogue")
+        ));
+        let huge_hit = "</font><font color=\"#228B22\">[Success: 5, Roll: 61] You chop into a huge reeking recruit!</font>";
+        let recruit_stun = "   </font><font color=\"#e12000\">   A reeking recruit is stunned!</font>";
+        assert!(!caused_stun(Some(recruit_stun), None, huge_hit, None));
+        let player_stun = "</font><font color=\"#e12000\">YOU ARE STUNNED!</font>";
+        assert_eq!(
+            red_stun_message(player_stun, &clean_game_line(player_stun)),
+            None
+        );
+        assert!(!caused_stun(Some(player_stun), None, guard_hit, None));
     }
 
     #[test]

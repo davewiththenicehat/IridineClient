@@ -57,10 +57,12 @@ in one TCP read;
 condition-based wound, fatigue, satiation, hydration, and encumbrance information;
 stance, busy, prone/standing, combat and stun changes; combat hit/miss and
 the Cunning Opportunist message. Action history attributes a stun only when a
-`#e12000` target-stun message immediately precedes a successful offensive hit
-and contains the target inferred from that attack (falling back to the action
-record's saved target when needed); a "no longer stunned" message does not
-count. Numeric skill
+`#e12000` enemy-stun message (`<enemy name> is stunned!`) immediately precedes
+a successful offensive hit and contains the character's target. The target is
+read from the opening sentence of the attack text (for example "into", "at",
+"toward", "across", "inside X's guard", or "kick X"), not from later sentences;
+a "no longer stunned" message does not count. The player's own `YOU ARE
+STUNNED!` message is not an enemy stun. Numeric skill
 ranks from the `skills`
 response are tracked per character and shown in Character State, while the
 complete response remains available for inspection. Wound condition is
