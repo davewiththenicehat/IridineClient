@@ -738,6 +738,26 @@ min-height: 0; }
   background: #094771;
 }
 
+.dropdown-action:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.dropdown-action:disabled:hover {
+  background: transparent;
+}
+
+.dropdown-section {
+  border-top: 1px solid #3a3a3a;
+  margin-top: 6px;
+  padding-top: 6px;
+}
+
+.menu-info-wrap {
+  max-width: 320px;
+  white-space: normal;
+}
+
 .dropdown-check {
   display: flex;
   gap: 8px;

@@ -5,6 +5,26 @@ import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import "./App.css";
 
+type ReplayProgress = {
+  fileIndex: number;
+  filesTotal: number;
+  fileName: string;
+  lines: number;
+  recordsWritten: number;
+};
+
+type ReplaySummary = {
+  files: number;
+  lines: number;
+  actions: number;
+  combatOffensive: number;
+  combatDefensive: number;
+  noncombat: number;
+  other: number;
+  errors: string[];
+  durationMs: number;
+};
+
 type LineKind = "system" | "command" | "game" | "error";
 
 type InputMode = "command" | "username" | "password";
@@ -960,6 +980,8 @@ function ClientApp() {
     useState<ConnectionStatus | null>(null);
   const [parserSnapshot, setParserSnapshot] = useState<ParserSnapshot | null>(null);
   const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const [replayRunning, setReplayRunning] = useState(false);
+  const [replayStatus, setReplayStatus] = useState<string | null>(null);
   const [rawStream, setRawStream] = useState<RawStreamEvent[]>([]);
   const [showRawStream, setShowRawStream] = useState(false);
   const [showErrorHistory, setShowErrorHistory] = useState(false);
@@ -1506,6 +1528,17 @@ function ClientApp() {
     }
   }
 
+  async function disconnectFromGame() {
+    try {
+      const status = await invoke<ConnectionStatus>("disconnect_from_game");
+      setConnectionStatus(status);
+      setInputMode(status.input_mode);
+      appendOutputLines([{ kind: "system", text: status.message }]);
+    } catch (error) {
+      appendOutputLines([{ kind: "error", text: `Disconnect error: ${String(error)}` }]);
+    }
+  }
+
   async function sendCommand() {
     const trimmed = command.trim();
 
@@ -1634,6 +1667,29 @@ function ClientApp() {
     localStorage.setItem("iridine.screenLogTimestamps", String(enabled));
   }
 
+  async function parseLogsToActionHistory() {
+    if (replayRunning) return;
+    const confirmed = window.confirm("This will CLEAR all action history and rebuild it by replaying every raw log file through the parser. Continue?");
+    if (!confirmed) return;
+    setReplayRunning(true);
+    setReplayStatus("Starting…");
+    let unlisten: (() => void) | undefined;
+    try {
+      unlisten = await listen<ReplayProgress>("action-replay-progress", (event) => {
+        const progress = event.payload;
+        setReplayStatus(`File ${progress.fileIndex}/${progress.filesTotal}: ${progress.lines.toLocaleString()} lines, ${progress.recordsWritten.toLocaleString()} records written`);
+      });
+      const summary = await invoke<ReplaySummary>("parse_logs_to_action_history");
+      const errorNote = summary.errors.length > 0 ? ` ${summary.errors.length} error(s): ${summary.errors[0]}` : "";
+      setReplayStatus(`Done: ${summary.files} files, ${summary.lines.toLocaleString()} lines, ${summary.actions.toLocaleString()} actions (${summary.combatOffensive} offensive, ${summary.combatDefensive} defensive, ${summary.noncombat} non-combat, ${summary.other} other) in ${(summary.durationMs / 1000).toFixed(1)}s.${errorNote}`);
+    } catch (error) {
+      setReplayStatus(`Failed: ${String(error)}`);
+    } finally {
+      unlisten?.();
+      setReplayRunning(false);
+    }
+  }
+
   async function openErrorHistory() {
     setShowErrorHistory(true);
     setAuditError(null);
@@ -1705,6 +1761,9 @@ function ClientApp() {
                   </button>
                   <button type="button" className="dropdown-action" onClick={() => { void reconnectToGame(); setOpenMenu(null); }}>
                     Reconnect
+                  </button>
+                  <button type="button" className="dropdown-action" disabled={!connectionStatus?.connected} onClick={() => { void disconnectFromGame(); setOpenMenu(null); }}>
+                    Disconnect
                   </button>
                 </div>
               )}
@@ -1798,6 +1857,13 @@ function ClientApp() {
                   <button type="button" className="dropdown-action" onClick={() => { setLogSettings("raw"); setOpenMenu(null); }}>
                     Raw Text Logging
                   </button>
+                  <div className="dropdown-section">
+                    <div className="menu-info">Developer</div>
+                    <button type="button" className="dropdown-action" disabled={replayRunning} onClick={() => void parseLogsToActionHistory()}>
+                      {replayRunning ? "Parsing logs…" : "Parse logs to action history"}
+                    </button>
+                    {replayStatus && <div className="menu-info menu-info-wrap">{replayStatus}</div>}
+                  </div>
                 </div>
               )}
             </div>
@@ -2167,10 +2233,14 @@ function openActionHistoryWindow() {
   }).catch((error) => console.error("Could not open action history window", error));
 }
 
+// Memory cap for the Actions window; the list renders in pages so the cap can be large.
+const MAX_ACTION_HISTORY_RECORDS = 100000;
+const ACTION_HISTORY_PAGE_SIZE = 300;
+
 function mergeActionRecords(existing: ActionRecord[], incoming: ActionRecord[]) {
   const records = new Map(existing.map((record) => [record.id, record]));
   for (const record of incoming) records.set(record.id, record);
-  return [...records.values()].sort((a, b) => a.sentAtMs - b.sentAtMs).slice(-2000);
+  return [...records.values()].sort((a, b) => a.sentAtMs - b.sentAtMs).slice(-MAX_ACTION_HISTORY_RECORDS);
 }
 
 type ActionHistoryTab = "combat-offensive" | "combat-defense" | "noncombat";
@@ -2224,6 +2294,15 @@ function ActionHistoryWindow() {
   const [filterTriggeredCo, setFilterTriggeredCo] = useState<ActionHistoryBooleanFilter>("any");
   const [filterBrokeBone, setFilterBrokeBone] = useState<ActionHistoryBooleanFilter>("any");
   const [filterPlayerStunned, setFilterPlayerStunned] = useState<ActionHistoryBooleanFilter>("any");
+  const [loading, setLoading] = useState(true);
+  const [shownCount, setShownCount] = useState(ACTION_HISTORY_PAGE_SIZE);
+  useEffect(() => {
+    setShownCount(ACTION_HISTORY_PAGE_SIZE);
+  }, [
+    activeTab, sortBy, sortDirection, filterStartDate, filterEndDate, filterActionType, filterHit,
+    filterSuccessComparison, filterSuccessValue, filterAction, filterDamage, filterCrit,
+    filterBleeding, filterStun, filterTriggeredCo, filterBrokeBone, filterPlayerStunned,
+  ]);
   const tabs: { id: ActionHistoryTab; label: string }[] = [
     { id: "combat-offensive", label: "Combat Offensive" },
     { id: "combat-defense", label: "Combat Defense" },
@@ -2290,12 +2369,17 @@ function ActionHistoryWindow() {
   );
 
   async function refreshHistory() {
+    setLoading(true);
+    // Let the loading message paint before the large load starts.
+    await new Promise((resolve) => setTimeout(resolve, 50));
     try {
       const history = await invoke<ActionRecord[]>("get_action_history");
       setRecords((current) => mergeActionRecords(history, current));
       setError(null);
     } catch (reason) {
       setError(`Could not refresh action history: ${String(reason)}`);
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -2320,19 +2404,38 @@ function ActionHistoryWindow() {
       if (active) setError(`Could not subscribe to action history errors: ${String(reason)}`);
     });
     void refreshHistory();
+    let unlistenRebuilt: (() => void) | undefined;
+    void listen("action-history-rebuilt", async () => {
+      setLoading(true);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      try {
+        setRecords(await invoke<ActionRecord[]>("get_action_history"));
+        setError(null);
+      } catch (reason) {
+        setError(`Could not reload rebuilt action history: ${String(reason)}`);
+      } finally {
+        setLoading(false);
+      }
+    }).then((cleanup) => {
+      if (active) unlistenRebuilt = cleanup;
+      else cleanup();
+    }).catch((reason) => {
+      if (active) setError(`Could not subscribe to action history rebuilds: ${String(reason)}`);
+    });
     return () => {
       active = false;
       unlistenRecord?.();
       unlistenError?.();
+      unlistenRebuilt?.();
     };
   }, []);
 
   return (
     <main className="raw-window-page">
       <header className="raw-window-header">
-        <span>Action History ({records.length})</span>
+        <span>Action History ({records.length}){loading ? " – Loading action history, please wait…" : ""}</span>
         <div className="raw-window-actions">
-          <button type="button" onClick={() => void refreshHistory()}>Refresh</button>
+          <button type="button" disabled={loading} onClick={() => void refreshHistory()}>Refresh</button>
         </div>
       </header>
       <div className="action-history-tabs" role="tablist" aria-label="Action history categories">
@@ -2379,6 +2482,7 @@ function ActionHistoryWindow() {
       <section className="action-history-toolbar" aria-label="Action history filters">
         <div className="action-history-toolbar-heading">
           <strong>Filter</strong>
+          <span>{visibleRecords.length} actions shown</span>
           <button type="button" onClick={() => setFilterBarExpanded((expanded) => !expanded)}>
             {filterBarExpanded ? "Collapse" : "Expand"}
           </button>
@@ -2443,13 +2547,17 @@ function ActionHistoryWindow() {
             {booleanFilterSelect("Caused stun", filterStun, setFilterStun)}
             {activeTab !== "combat-defense" && booleanFilterSelect("Triggered CO", filterTriggeredCo, setFilterTriggeredCo)}
             {booleanFilterSelect("Broke bone", filterBrokeBone, setFilterBrokeBone)}
+            <div className="action-history-control">
+              <span>Matching actions</span>
+              <strong>{visibleRecords.length} of {records.filter((record) => getActionHistoryTab(record) === activeTab).length}</strong>
+            </div>
           </div>
         )}
       </section>
       {error && <div className="audit-error">{error}</div>}
       <div className="audit-content">
         {visibleRecords.length === 0 && <div className="audit-empty">No matching {tabs.find((tab) => tab.id === activeTab)?.label ?? activeTab} action records.</div>}
-        {visibleRecords.map((record) => (
+        {visibleRecords.slice(0, shownCount).map((record) => (
           <article className="audit-event action-record" key={record.id}>
             <div className="audit-event-heading">
               <span className="audit-event-type">{record.actionName}</span>
@@ -2508,6 +2616,11 @@ function ActionHistoryWindow() {
             </details>
           </article>
         ))}
+        {visibleRecords.length > shownCount && (
+          <button type="button" onClick={() => setShownCount((count) => count + ACTION_HISTORY_PAGE_SIZE)}>
+            Show more ({shownCount} of {visibleRecords.length} shown)
+          </button>
+        )}
       </div>
     </main>
   );

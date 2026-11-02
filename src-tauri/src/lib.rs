@@ -1,4 +1,4 @@
-use chrono::Local;
+use chrono::{DateTime, TimeZone};
 use reqwest::cookie::{CookieStore, Jar};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,6 +16,41 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager};
+
+thread_local! {
+    // Set only by the log replay thread so parser code sees log time instead of wall-clock time.
+    static CLOCK_OVERRIDE_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Drop-in for `chrono::Local` whose `now()` honours the replay clock on the current thread.
+struct Local;
+
+impl Local {
+    fn now() -> DateTime<chrono::Local> {
+        CLOCK_OVERRIDE_MS
+            .with(|clock| clock.get())
+            .and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single())
+            .unwrap_or_else(chrono::Local::now)
+    }
+}
+
+struct ClockOverrideGuard;
+
+impl ClockOverrideGuard {
+    fn new() -> Self {
+        Self
+    }
+
+    fn set(&self, ms: i64) {
+        CLOCK_OVERRIDE_MS.with(|clock| clock.set(Some(ms)));
+    }
+}
+
+impl Drop for ClockOverrideGuard {
+    fn drop(&mut self) {
+        CLOCK_OVERRIDE_MS.with(|clock| clock.set(None));
+    }
+}
 
 const GAME_HOST: &str = "game.eternalcitygame.com";
 const GAME_PORT: u16 = 6730;
@@ -568,23 +603,40 @@ fn is_noncombat_action_type(action_type: &str) -> bool {
     action_type.starts_with("noncombat.")
 }
 
-fn write_action_record(app: &AppHandle, record: ActionRecord) -> Result<(), String> {
+fn action_history_file_name(action_type: &str) -> &'static str {
+    if is_combat_defense_action_type(action_type) {
+        "combat-defensive.jsonl"
+    } else if is_combat_action_type(action_type) {
+        "combat-offensive.jsonl"
+    } else if is_noncombat_action_type(action_type) {
+        "noncombat.jsonl"
+    } else {
+        "action-history.jsonl"
+    }
+}
+
+const ACTION_HISTORY_FILE_NAMES: [&str; 4] = [
+    "combat-offensive.jsonl",
+    "combat-defensive.jsonl",
+    "noncombat.jsonl",
+    "action-history.jsonl",
+];
+
+fn app_data_directory(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    app.path()
+        .app_data_dir()
+        .map_err(|error| format!("Could not locate application data folder: {}", error))
+}
+
+fn write_action_record_to(
+    directory: &std::path::Path,
+    record: &ActionRecord,
+) -> Result<(), String> {
     let _guard = ACTION_WRITE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .map_err(|_| "Could not lock action history.".to_string())?;
-    let path = if is_combat_defense_action_type(&record.action_type) {
-        combat_defensive_history_path(app)?
-    } else if is_combat_action_type(&record.action_type) {
-        combat_offensive_history_path(app)?
-    } else if is_noncombat_action_type(&record.action_type) {
-        noncombat_history_path(app)?
-    } else {
-        action_history_path(app)?
-    };
-    let directory = path
-        .parent()
-        .ok_or_else(|| "Action history path has no parent folder.".to_string())?;
+    let path = directory.join(action_history_file_name(&record.action_type));
     fs::create_dir_all(directory)
         .map_err(|error| format!("Could not create action history folder: {}", error))?;
     let mut file = OpenOptions::new()
@@ -592,11 +644,15 @@ fn write_action_record(app: &AppHandle, record: ActionRecord) -> Result<(), Stri
         .append(true)
         .open(&path)
         .map_err(|error| format!("Could not open action history: {}", error))?;
-    let mut serialized = serde_json::to_vec(&record)
+    let mut serialized = serde_json::to_vec(record)
         .map_err(|error| format!("Could not serialize action record: {}", error))?;
     serialized.push(b'\n');
     file.write_all(&serialized)
-        .map_err(|error| format!("Could not write action record: {}", error))?;
+        .map_err(|error| format!("Could not write action record: {}", error))
+}
+
+fn write_action_record(app: &AppHandle, record: ActionRecord) -> Result<(), String> {
+    write_action_record_to(&app_data_directory(app)?, &record)?;
     let _ = app.emit("action-record", record);
     Ok(())
 }
@@ -941,6 +997,8 @@ fn get_audit_history(app: AppHandle) -> Result<Vec<AuditEvent>, String> {
     Ok(events.into_iter().collect())
 }
 
+const MAX_ACTION_HISTORY_RECORDS: usize = 100_000;
+
 #[tauri::command]
 fn get_action_history(app: AppHandle) -> Result<Vec<ActionRecord>, String> {
     let _guard = ACTION_WRITE_LOCK
@@ -974,21 +1032,22 @@ fn get_action_history(app: AppHandle) -> Result<Vec<ActionRecord>, String> {
                     error
                 )
             })?;
-            let record = serde_json::from_str::<ActionRecord>(&line).map_err(|error| {
-                format!(
-                    "Could not parse action history {} line {}: {}",
+            // A torn last line (for example after a crash) must not hide the whole history.
+            let Ok(record) = serde_json::from_str::<ActionRecord>(&line) else {
+                eprintln!(
+                    "Skipping unreadable action history {} line {}.",
                     path.display(),
-                    index + 1,
-                    error
-                )
-            })?;
+                    index + 1
+                );
+                continue;
+            };
             latest.insert(record.id.clone(), record);
         }
     }
     let mut records: Vec<_> = latest.into_values().collect();
     records.sort_by_key(|record| record.sent_at_ms);
-    if records.len() > 2000 {
-        records.drain(..records.len() - 2000);
+    if records.len() > MAX_ACTION_HISTORY_RECORDS {
+        records.drain(..records.len() - MAX_ACTION_HISTORY_RECORDS);
     }
     Ok(records)
 }
@@ -1175,16 +1234,20 @@ fn begin_action_command(
     let mut parser = parser_state
         .lock()
         .map_err(|_| "Could not lock parser state to track action.".to_string())?;
+    begin_action_command_in(&mut parser, command_id, command);
+    Ok(())
+}
+
+fn begin_action_command_in(parser: &mut ParserState, command_id: &str, command: &str) {
     let timestamp_ms = Local::now().timestamp_millis();
     let pending = PendingCommand {
         command_id: command_id.to_string(),
         command: command.trim().to_string(),
         character: parser.active_character.clone(),
         sent_at_ms: timestamp_ms,
-        state_before: action_state_snapshot(&parser),
+        state_before: action_state_snapshot(parser),
     };
     parser.pending_command = Some(pending);
-    Ok(())
 }
 
 fn parse_success_result(line: &str) -> Option<(u32, Option<u32>)> {
@@ -1477,7 +1540,6 @@ fn update_action_outcome(
     if is_result_line {
         action.outcome.caused_stun = action.action_type != "combat.defense"
             && is_combat_action_type(&action.action_type)
-            && action.outcome.hit == Some(true)
             && preceding_red_stun_message.is_some_and(|stun_message| {
                 infer_combat_target(line)
                     .or_else(|| action.state_before.target.clone())
@@ -1587,6 +1649,8 @@ fn ensure_action_for_result(
             parser.action_updates.push(action);
         } else {
             action.status = "result_received".to_string();
+            // The success line is the game's "you are now busy"; the busy period starts here.
+            action.busy_started_at_ms = Some(timestamp_ms);
             parser.active_action = Some(action.clone());
             parser.action_updates.push(action);
         }
@@ -1686,9 +1750,13 @@ fn latest_action_updates(updates: Vec<ActionRecord>) -> Vec<ActionRecord> {
     records
 }
 
+fn take_action_updates(parser: &mut ParserState) -> Vec<ActionRecord> {
+    latest_action_updates(std::mem::take(&mut parser.action_updates))
+}
+
 fn flush_action_updates(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>) {
     let updates = match parser_state.lock() {
-        Ok(mut parser) => std::mem::take(&mut parser.action_updates),
+        Ok(mut parser) => take_action_updates(&mut parser),
         Err(_) => {
             let _ = app.emit(
                 "action-history-error",
@@ -1697,7 +1765,6 @@ fn flush_action_updates(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>)
             return;
         }
     };
-    let updates = latest_action_updates(updates);
     for record in updates {
         if let Err(error) = write_action_record(app, record) {
             eprintln!("Action history write failed: {}", error);
@@ -1734,10 +1801,7 @@ fn push_parser_event(
         if !action.events.iter().any(|existing| existing == event_type) {
             action.events.push(event_type.to_string());
         }
-        if event_type == "character.busy.started" && action.busy_started_at_ms.is_none() {
-            action.busy_started_at_ms = Some(timestamp_ms);
-            action.status = "busy".to_string();
-        } else if event_type == "character.busy.ended" {
+        if event_type == "character.busy.ended" {
             action.busy_ended_at_ms = Some(timestamp_ms);
             let start = action.busy_started_at_ms.unwrap_or(action.sent_at_ms);
             action.busy_duration_ms = Some(timestamp_ms.saturating_sub(start));
@@ -3196,36 +3260,51 @@ fn update_condition(
     );
 }
 
+struct IngestedText {
+    events: Vec<ParserEvent>,
+    action_updates: Vec<ActionRecord>,
+    updated_offensive_colors: Option<BTreeMap<String, String>>,
+    stats_capture_completed: bool,
+}
+
+// Single receive-path step shared by live play and log replay.
+fn ingest_received_text(parser: &mut ParserState, text: &str) -> IngestedText {
+    let previous_offensive_colors = parser.offensive_colors.clone();
+    let stats_capture_active = parser.pending_capture.as_deref() == Some("stats");
+    process_input_chunk(parser, text);
+    let events = std::mem::take(&mut parser.unemitted_events);
+    let action_updates = take_action_updates(parser);
+    let updated_offensive_colors = (parser.offensive_colors != previous_offensive_colors)
+        .then(|| parser.offensive_colors.clone());
+    IngestedText {
+        events,
+        action_updates,
+        updated_offensive_colors,
+        stats_capture_completed: stats_capture_active && parser.pending_capture.is_none(),
+    }
+}
+
 fn parse_incoming_text(
     app: &AppHandle,
     parser_state: &Arc<Mutex<ParserState>>,
     text: &str,
 ) -> bool {
-    let (events, action_updates, mut snapshot, updated_offensive_colors, stats_capture_completed) =
-        match parser_state.lock() {
-            Ok(mut parser) => {
-                let previous_offensive_colors = parser.offensive_colors.clone();
-                let stats_capture_active = parser.pending_capture.as_deref() == Some("stats");
-                process_input_chunk(&mut parser, text);
-                let events = std::mem::take(&mut parser.unemitted_events);
-                let action_updates =
-                    latest_action_updates(std::mem::take(&mut parser.action_updates));
-                let updated_offensive_colors = (parser.offensive_colors
-                    != previous_offensive_colors)
-                    .then(|| parser.offensive_colors.clone());
-                (
-                    events,
-                    action_updates,
-                    parser_snapshot(&parser),
-                    updated_offensive_colors,
-                    stats_capture_active && parser.pending_capture.is_none(),
-                )
-            }
-            Err(_) => {
-                let _ = app.emit("parser-error", "Could not lock parser state.");
-                return false;
-            }
-        };
+    let (ingested, mut snapshot) = match parser_state.lock() {
+        Ok(mut parser) => {
+            let ingested = ingest_received_text(&mut parser, text);
+            (ingested, parser_snapshot(&parser))
+        }
+        Err(_) => {
+            let _ = app.emit("parser-error", "Could not lock parser state.");
+            return false;
+        }
+    };
+    let IngestedText {
+        events,
+        action_updates,
+        updated_offensive_colors,
+        stats_capture_completed,
+    } = ingested;
     snapshot.events.clear();
     if let Some(colors) = updated_offensive_colors {
         if let Err(error) = persist_offensive_colors(app, &colors) {
@@ -3275,20 +3354,24 @@ fn process_input_chunk(parser: &mut ParserState, text: &str) {
     }
 }
 
-fn set_parser_capture(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>, command: &str) {
+fn apply_parser_capture(parser: &mut ParserState, command: &str) {
     let command_name = command.trim().to_lowercase();
+    parser.pending_capture = match command_name.as_str() {
+        "skills" | "stats" => Some(command_name.clone()),
+        "condition" | "cond" => Some("condition".to_string()),
+        "ih" | "inhand" => Some("inhand".to_string()),
+        "iw" => Some("weight".to_string()),
+        _ => None,
+    };
+    if parser.pending_capture.is_some() {
+        parser.captured_response_lines.clear();
+    }
+}
+
+fn set_parser_capture(app: &AppHandle, parser_state: &Arc<Mutex<ParserState>>, command: &str) {
     let mut snapshot = match parser_state.lock() {
         Ok(mut parser) => {
-            parser.pending_capture = match command_name.as_str() {
-                "skills" | "stats" => Some(command_name.clone()),
-                "condition" | "cond" => Some("condition".to_string()),
-                "ih" | "inhand" => Some("inhand".to_string()),
-                "iw" => Some("weight".to_string()),
-                _ => None,
-            };
-            if parser.pending_capture.is_some() {
-                parser.captured_response_lines.clear();
-            }
+            apply_parser_capture(&mut parser, command);
             parser_snapshot(&parser)
         }
         Err(_) => {
@@ -3679,6 +3762,11 @@ fn connect_to_game(
     app: AppHandle,
     state: tauri::State<ClientState>,
 ) -> Result<ConnectionStatus, String> {
+    if REPLAY_RUNNING.load(Ordering::SeqCst) {
+        return Err(
+            "Wait for the action history log replay to finish before connecting.".to_string(),
+        );
+    }
     let mut stream_guard = state
         .stream
         .lock()
@@ -3807,6 +3895,37 @@ fn reconnect_to_game(
     let mut status = connect_to_game(app, state)?;
     status.message = format!("Reconnect attempt: {}", status.message);
     Ok(status)
+}
+
+#[tauri::command]
+fn disconnect_from_game(state: tauri::State<ClientState>) -> Result<ConnectionStatus, String> {
+    // Bumping the generation makes the reader thread discard its stale socket quietly.
+    state.connection_generation.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut stream_guard = state
+            .stream
+            .lock()
+            .map_err(|_| "Could not lock connection state.".to_string())?;
+        if let Some(stream) = stream_guard.take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        let mut phase_guard = state
+            .login_phase
+            .lock()
+            .map_err(|_| "Could not lock login phase.".to_string())?;
+        *phase_guard = LoginPhase::Disconnected;
+    }
+    *state
+        .username
+        .lock()
+        .map_err(|_| "Could not lock username.".to_string())? = None;
+    Ok(ConnectionStatus {
+        connected: false,
+        host: GAME_HOST.to_string(),
+        port: GAME_PORT,
+        message: "Disconnected.".to_string(),
+        input_mode: "command".to_string(),
+    })
 }
 
 #[tauri::command]
@@ -4017,6 +4136,448 @@ fn send_command(
     }
 }
 
+static REPLAY_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RawLogDirection {
+    Receive,
+    Send,
+}
+
+#[derive(Debug, PartialEq)]
+struct RawLogEntry {
+    timestamp_ms: i64,
+    direction: RawLogDirection,
+    text: String,
+}
+
+enum RawLogHeader {
+    Valid(i64, RawLogDirection),
+    // Logs written without timestamps use a bare "Receive" / "Send" header line.
+    Bare(RawLogDirection),
+    // Looks like a header but is damaged (the live logger can interleave concurrent writes).
+    Malformed,
+    NotHeader,
+}
+
+fn parse_raw_log_header(line: &str) -> RawLogHeader {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    match trimmed {
+        "Receive" => return RawLogHeader::Bare(RawLogDirection::Receive),
+        "Send" => return RawLogHeader::Bare(RawLogDirection::Send),
+        _ => {}
+    }
+    let (bracketed, rest) = match trimmed.strip_prefix('[') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed),
+    };
+    let Some(stamp) = rest.get(..23) else {
+        return RawLogHeader::NotHeader;
+    };
+    let Ok(naive) = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d %H:%M:%S%.3f") else {
+        return RawLogHeader::NotHeader;
+    };
+    let Some(tail) = rest[23..].strip_prefix(']') else {
+        return RawLogHeader::NotHeader;
+    };
+    let direction = match tail {
+        " Receive" => Some(RawLogDirection::Receive),
+        " Send" => Some(RawLogDirection::Send),
+        _ => None,
+    };
+    let timestamp_ms = chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|time| time.timestamp_millis());
+    match (bracketed, direction, timestamp_ms) {
+        (true, Some(direction), Some(ms)) => RawLogHeader::Valid(ms, direction),
+        _ => RawLogHeader::Malformed,
+    }
+}
+
+fn log_start_ms_from_file_name(file_name: &str) -> Option<i64> {
+    let stamp = file_name
+        .strip_prefix("Iridine_RawLog_")?
+        .strip_suffix(".log")?;
+    let naive = chrono::NaiveDateTime::parse_from_str(stamp, "%Y-%m-%d_%H-%M-%S").ok()?;
+    chrono::Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .map(|time| time.timestamp_millis())
+}
+
+// The logger writes "[timestamp] Direction\n" + text + "\n", so each entry body is everything up to
+// the next header minus exactly one trailing "\n". Header lines never reach the parser.
+// Entries without a timestamp get the previous entry's time plus 1 ms, starting at `start_ms`
+// (the session start time from the file name), so order is kept but durations are not real.
+fn parse_raw_log(content: &str, start_ms: i64) -> (Vec<RawLogEntry>, usize) {
+    fn finish(current: Option<RawLogEntry>, entries: &mut Vec<RawLogEntry>) {
+        if let Some(mut entry) = current {
+            if entry.text.ends_with('\n') {
+                entry.text.pop();
+            }
+            entries.push(entry);
+        }
+    }
+    let mut entries = Vec::new();
+    let mut malformed = 0;
+    let mut current: Option<RawLogEntry> = None;
+    let mut last_ms = start_ms;
+    for line in content.split_inclusive('\n') {
+        match parse_raw_log_header(line) {
+            RawLogHeader::Valid(timestamp_ms, direction) => {
+                finish(current.take(), &mut entries);
+                last_ms = timestamp_ms;
+                current = Some(RawLogEntry {
+                    timestamp_ms,
+                    direction,
+                    text: String::new(),
+                });
+            }
+            RawLogHeader::Bare(direction) => {
+                finish(current.take(), &mut entries);
+                last_ms += 1;
+                current = Some(RawLogEntry {
+                    timestamp_ms: last_ms,
+                    direction,
+                    text: String::new(),
+                });
+            }
+            RawLogHeader::Malformed => {
+                finish(current.take(), &mut entries);
+                malformed += 1;
+            }
+            RawLogHeader::NotHeader => {
+                if let Some(entry) = current.as_mut() {
+                    entry.text.push_str(line);
+                }
+            }
+        }
+    }
+    finish(current, &mut entries);
+    (entries, malformed)
+}
+
+fn is_login_handshake_send(text: &str) -> bool {
+    let first = text.lines().next().unwrap_or_default();
+    ["SKOTOS ", "USER ", "SECRET ", "HASH "]
+        .iter()
+        .any(|prefix| first.starts_with(prefix))
+}
+
+#[derive(Default)]
+struct ReplayTally {
+    records_written: usize,
+    lines: usize,
+    receive_entries: usize,
+    send_entries: usize,
+    commands_sent: usize,
+    latest_by_id: BTreeMap<String, (&'static str, bool)>,
+}
+
+fn write_replay_records(
+    directory: &std::path::Path,
+    records: Vec<ActionRecord>,
+    tally: &mut ReplayTally,
+    errors: &mut Vec<String>,
+) {
+    for record in records {
+        match write_action_record_to(directory, &record) {
+            Ok(()) => {
+                tally.records_written += 1;
+                tally.latest_by_id.insert(
+                    record.id.clone(),
+                    (
+                        action_history_file_name(&record.action_type),
+                        record.outcome.caused_stun,
+                    ),
+                );
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+}
+
+// Feeds log entries through the same parser entry points as live play: sent commands use
+// apply_parser_capture + begin_action_command_in, received text uses ingest_received_text.
+fn replay_entries(
+    parser: &mut ParserState,
+    entries: &[RawLogEntry],
+    directory: &std::path::Path,
+    clock: &ClockOverrideGuard,
+    tally: &mut ReplayTally,
+    errors: &mut Vec<String>,
+) {
+    for entry in entries {
+        clock.set(entry.timestamp_ms);
+        match entry.direction {
+            RawLogDirection::Receive => {
+                tally.receive_entries += 1;
+                tally.lines += entry.text.matches('\n').count();
+                let ingested = ingest_received_text(parser, &entry.text);
+                write_replay_records(directory, ingested.action_updates, tally, errors);
+            }
+            RawLogDirection::Send => {
+                tally.send_entries += 1;
+                if is_login_handshake_send(&entry.text) {
+                    continue;
+                }
+                for command in entry.text.split_terminator('\n') {
+                    let command = command.trim_end_matches('\r');
+                    tally.commands_sent += 1;
+                    apply_parser_capture(parser, command.trim());
+                    let command_id = next_command_id(entry.timestamp_ms);
+                    begin_action_command_in(parser, &command_id, command.trim());
+                    let updates = take_action_updates(parser);
+                    write_replay_records(directory, updates, tally, errors);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplaySummary {
+    files: usize,
+    entries: usize,
+    receive_entries: usize,
+    send_entries: usize,
+    commands_sent: usize,
+    malformed_entries: usize,
+    lines: usize,
+    records_written: usize,
+    actions: usize,
+    combat_offensive: usize,
+    combat_defensive: usize,
+    noncombat: usize,
+    other: usize,
+    caused_stun: usize,
+    errors: Vec<String>,
+    duration_ms: u128,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayProgress {
+    file_index: usize,
+    files_total: usize,
+    file_name: String,
+    lines: usize,
+    records_written: usize,
+}
+
+fn list_raw_log_files(directory: &std::path::Path) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut files: Vec<_> = fs::read_dir(directory)
+        .map_err(|error| {
+            format!(
+                "Could not read raw log folder {}: {}",
+                directory.display(),
+                error
+            )
+        })?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("log"))
+        })
+        .collect();
+    // File names embed the session start time, so name order is chronological.
+    files.sort();
+    Ok(files)
+}
+
+// Records are appended on every update (busy, result, completed); this keeps only the
+// latest line per action so files hold one line per action. Unreadable lines are dropped.
+fn compact_action_history_files(directory: &std::path::Path) -> Result<(), String> {
+    let _guard = ACTION_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "Could not lock action history.".to_string())?;
+    for name in ACTION_HISTORY_FILE_NAMES {
+        let path = directory.join(name);
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("Could not read {}: {}", name, error)),
+        };
+        let mut latest: BTreeMap<String, (i64, String)> = BTreeMap::new();
+        let mut total_lines = 0usize;
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
+            total_lines += 1;
+            if let Ok(record) = serde_json::from_str::<ActionRecord>(&line) {
+                latest.insert(record.id.clone(), (record.sent_at_ms, line));
+            }
+        }
+        if latest.len() == total_lines {
+            continue;
+        }
+        let mut lines: Vec<_> = latest.into_values().collect();
+        lines.sort_by_key(|(sent_at_ms, _)| *sent_at_ms);
+        let temporary = directory.join(format!("{}.tmp", name));
+        let mut output = String::new();
+        for (_, line) in lines {
+            output.push_str(&line);
+            output.push('\n');
+        }
+        fs::write(&temporary, output)
+            .map_err(|error| format!("Could not write compacted {}: {}", name, error))?;
+        fs::rename(&temporary, &path)
+            .map_err(|error| format!("Could not replace {}: {}", name, error))?;
+    }
+    Ok(())
+}
+
+fn clear_action_history_files(directory: &std::path::Path) -> Result<(), String> {
+    let _guard = ACTION_WRITE_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .map_err(|_| "Could not lock action history.".to_string())?;
+    for name in ACTION_HISTORY_FILE_NAMES {
+        match fs::remove_file(directory.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Could not clear {}: {}", name, error)),
+        }
+    }
+    Ok(())
+}
+
+fn rebuild_action_history(
+    log_directory: &std::path::Path,
+    output_directory: &std::path::Path,
+    mut on_progress: impl FnMut(&ReplayProgress),
+) -> Result<ReplaySummary, String> {
+    let started = std::time::Instant::now();
+    let files = list_raw_log_files(log_directory)?;
+    if files.is_empty() {
+        return Err(format!(
+            "No .log files found in {}; action history was not changed.",
+            log_directory.display()
+        ));
+    }
+    clear_action_history_files(output_directory)?;
+
+    let clock = ClockOverrideGuard::new();
+    let mut summary = ReplaySummary {
+        files: files.len(),
+        ..ReplaySummary::default()
+    };
+    let mut tally = ReplayTally::default();
+    // Learned offensive colors persist across sessions like offensive-colors.json does live.
+    let mut offensive_colors = BTreeMap::new();
+    for (index, path) in files.iter().enumerate() {
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        match fs::read(path) {
+            Ok(bytes) => {
+                let start_ms = log_start_ms_from_file_name(&file_name).unwrap_or(0);
+                let (entries, malformed) =
+                    parse_raw_log(&String::from_utf8_lossy(&bytes), start_ms);
+                summary.entries += entries.len();
+                summary.malformed_entries += malformed;
+                // Each raw log file is one app run, and the live parser is never reset within a run.
+                let mut parser = ParserState {
+                    offensive_colors: std::mem::take(&mut offensive_colors),
+                    ..ParserState::default()
+                };
+                replay_entries(
+                    &mut parser,
+                    &entries,
+                    output_directory,
+                    &clock,
+                    &mut tally,
+                    &mut summary.errors,
+                );
+                offensive_colors = std::mem::take(&mut parser.offensive_colors);
+            }
+            Err(error) => summary
+                .errors
+                .push(format!("Could not read {}: {}", file_name, error)),
+        }
+        on_progress(&ReplayProgress {
+            file_index: index + 1,
+            files_total: files.len(),
+            file_name,
+            lines: tally.lines,
+            records_written: tally.records_written,
+        });
+    }
+
+    summary.receive_entries = tally.receive_entries;
+    summary.send_entries = tally.send_entries;
+    summary.commands_sent = tally.commands_sent;
+    summary.lines = tally.lines;
+    summary.records_written = tally.records_written;
+    summary.actions = tally.latest_by_id.len();
+    for (file_name, caused_stun) in tally.latest_by_id.values() {
+        match *file_name {
+            "combat-offensive.jsonl" => summary.combat_offensive += 1,
+            "combat-defensive.jsonl" => summary.combat_defensive += 1,
+            "noncombat.jsonl" => summary.noncombat += 1,
+            _ => summary.other += 1,
+        }
+        if *caused_stun {
+            summary.caused_stun += 1;
+        }
+    }
+    compact_action_history_files(output_directory)?;
+    summary.duration_ms = started.elapsed().as_millis();
+    Ok(summary)
+}
+
+struct ReplayRunningGuard;
+
+impl Drop for ReplayRunningGuard {
+    fn drop(&mut self) {
+        REPLAY_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+async fn parse_logs_to_action_history(
+    app: AppHandle,
+    state: tauri::State<'_, ClientState>,
+) -> Result<ReplaySummary, String> {
+    let connected = state
+        .stream
+        .lock()
+        .map_err(|_| "Could not lock connection state.".to_string())?
+        .is_some();
+    if connected {
+        return Err(
+            "Disconnect from the game before rebuilding action history from logs.".to_string(),
+        );
+    }
+    if REPLAY_RUNNING.swap(true, Ordering::SeqCst) {
+        return Err("A log replay is already running.".to_string());
+    }
+    let guard = ReplayRunningGuard;
+    let output_directory = app_data_directory(&app)?;
+    let log_directory = std::path::PathBuf::from(
+        logging_settings()
+            .lock()
+            .map(|value| value.raw_folder.clone())
+            .unwrap_or_else(|_| default_logging_settings().raw_folder),
+    );
+    let progress_app = app.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = guard;
+        rebuild_action_history(&log_directory, &output_directory, |progress| {
+            let _ = progress_app.emit("action-replay-progress", progress.clone());
+        })
+    })
+    .await
+    .map_err(|error| format!("Log replay failed: {}", error))??;
+    let _ = app.emit("action-history-rebuilt", result.clone());
+    Ok(result)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -4037,6 +4598,11 @@ pub fn run() {
             parser: Arc::new(Mutex::new(ParserState::default())),
         })
         .setup(|app| {
+            if let Ok(directory) = app_data_directory(app.handle()) {
+                if let Err(error) = compact_action_history_files(&directory) {
+                    eprintln!("Action history compaction failed: {}", error);
+                }
+            }
             let path = offensive_color_path(app.handle()).map_err(std::io::Error::other)?;
             match fs::read_to_string(path) {
                 Ok(json) => match serde_json::from_str::<BTreeMap<String, String>>(&json) {
@@ -4078,6 +4644,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             connect_to_game,
             reconnect_to_game,
+            disconnect_from_game,
             get_connection_status,
             send_command,
             save_logging_settings,
@@ -4086,7 +4653,7 @@ pub fn run() {
             get_raw_history,
             get_audit_history,
             get_action_history,
-            get_automation_directory,
+            parse_logs_to_action_history,
             read_automation_json,
             write_automation_json,
             get_parser_snapshot,
@@ -4782,18 +5349,45 @@ mod tests {
     #[test]
     fn infers_the_attacked_target_from_the_opening_sentence() {
         for (attack, expected) in [
-            ("[Success: 8, Roll: 39] You step inside a rotting recruit's guard with a hacking strike from your boison axe! He suffers a severe cut to his head. Following the axe impact, you snap your forehead forward into a rotting recruit! He suffers a ugly bruise to his head. a rotting recruit stumbles backward, momentarily dazed!", "rotting recruit"),
-            ("[Success: 5, Roll: 57] You step in and swing your boison axe in a sudden, erratic arc toward a ruffian with a scarred forehead! He suffers a gaping wound to his right thigh.", "ruffian"),
-            ("[Success: 5, Roll: 100] You sweep your bone axe in a low, wide cleaving arc across a reeking recruit, rotating smoothly into your follow-through!", "reeking recruit"),
-            ("[Success: 5, Roll: 89] You kick a huge reeking recruit in the legs! Your toe strikes precisely at the joint and a huge reeking recruit crumples down in pain!", "huge reeking recruit"),
-            ("[Success: 5, Roll: 59] Putting your weight behind the heavy wedge of your boison axe, you drive a heavy sundering chop into a decomposed old soldier's defenses!", "decomposed old soldier"),
-            ("[Success: 11, Roll: 10] You swing your boison axe into a rotating chop at a slimy old soldier, but miss.", "slimy old soldier"),
-            ("[Success: 5, Roll: 71] You raise both your boison axe and finely crafted black walnut-hafted axe with a boar jawbone blade overhead and bring them down like twin fangs toward a decaying recruit!", "decaying recruit"),
+            (
+                "[Success: 8, Roll: 39] You step inside a rotting recruit's guard with a hacking strike from your boison axe! He suffers a severe cut to his head. Following the axe impact, you snap your forehead forward into a rotting recruit! He suffers a ugly bruise to his head. a rotting recruit stumbles backward, momentarily dazed!",
+                "rotting recruit",
+            ),
+            (
+                "[Success: 5, Roll: 57] You step in and swing your boison axe in a sudden, erratic arc toward a ruffian with a scarred forehead! He suffers a gaping wound to his right thigh.",
+                "ruffian",
+            ),
+            (
+                "[Success: 5, Roll: 100] You sweep your bone axe in a low, wide cleaving arc across a reeking recruit, rotating smoothly into your follow-through!",
+                "reeking recruit",
+            ),
+            (
+                "[Success: 5, Roll: 89] You kick a huge reeking recruit in the legs! Your toe strikes precisely at the joint and a huge reeking recruit crumples down in pain!",
+                "huge reeking recruit",
+            ),
+            (
+                "[Success: 5, Roll: 59] Putting your weight behind the heavy wedge of your boison axe, you drive a heavy sundering chop into a decomposed old soldier's defenses!",
+                "decomposed old soldier",
+            ),
+            (
+                "[Success: 11, Roll: 10] You swing your boison axe into a rotating chop at a slimy old soldier, but miss.",
+                "slimy old soldier",
+            ),
+            (
+                "[Success: 5, Roll: 71] You raise both your boison axe and finely crafted black walnut-hafted axe with a boar jawbone blade overhead and bring them down like twin fangs toward a decaying recruit!",
+                "decaying recruit",
+            ),
         ] {
-            assert_eq!(infer_combat_target(attack).as_deref(), Some(expected), "{attack}");
+            assert_eq!(
+                infer_combat_target(attack).as_deref(),
+                Some(expected),
+                "{attack}"
+            );
         }
         assert_eq!(
-            infer_combat_target("[Success: 53, Roll: 77] You take up a menacing, rhythmic harrower's guard, weaving your paired axes in tight, measured arcs."),
+            infer_combat_target(
+                "[Success: 53, Roll: 77] You take up a menacing, rhythmic harrower's guard, weaving your paired axes in tight, measured arcs."
+            ),
             None
         );
     }
@@ -4871,7 +5465,8 @@ mod tests {
             Some("massive aralex")
         ));
         assert!(caused_stun(Some(observed_stun), None, observed_hit, None));
-        assert!(!caused_stun(Some(stun), None, miss, Some("massive aralex")));
+        // A stun message right before the attack counts even if a follow-up strike misses.
+        assert!(caused_stun(Some(stun), None, miss, Some("massive aralex")));
         assert!(!caused_stun(
             Some("<font color=\"#e12000\">A massive aralex is no longer stunned!</font>"),
             None,
@@ -4908,8 +5503,7 @@ mod tests {
             guard_hit,
             Some("horizontal")
         ));
-        let other_rogue_stun =
-            "   </font><font color=\"#e12000\">   A rogue is stunned!</font>";
+        let other_rogue_stun = "   </font><font color=\"#e12000\">   A rogue is stunned!</font>";
         assert!(!caused_stun(
             Some(other_rogue_stun),
             None,
@@ -4917,7 +5511,8 @@ mod tests {
             Some("scarred rogue")
         ));
         let huge_hit = "</font><font color=\"#228B22\">[Success: 5, Roll: 61] You chop into a huge reeking recruit!</font>";
-        let recruit_stun = "   </font><font color=\"#e12000\">   A reeking recruit is stunned!</font>";
+        let recruit_stun =
+            "   </font><font color=\"#e12000\">   A reeking recruit is stunned!</font>";
         assert!(!caused_stun(Some(recruit_stun), None, huge_hit, None));
         let player_stun = "</font><font color=\"#e12000\">YOU ARE STUNNED!</font>";
         assert_eq!(
@@ -5804,5 +6399,156 @@ mod tests {
                 Some(("lighting", "50".to_string()))
             );
         }
+    }
+
+    fn synthetic_log() -> String {
+        let stun = "   </font><font color=\"#e12000\">   A massive aralex is stunned!</font>";
+        let miss = "<font color=\"#228b22\">[Success: 40, Roll: 75] You swing at a massive aralex, but miss.</font>";
+        let hit = "</font><font color=\"#228B22\">[Success: 40, Roll: 75] Tilting your shield forward, you slam the rim up into a massive aralex! </font><font color=\"#7CFC00\"> Critical Hit! </font>";
+        let (hit_head, hit_tail) = hit.split_at(60);
+        // Mirrors log_raw: "[stamp] Direction\n" + text + "\n".
+        [
+            "[2026-10-22 15:00:00.000] Receive\nLogin: \r\nYou see a quiet room.\r\n\n",
+            "[2026-10-22 15:00:01.000] Send\nSKOTOS Zealous 0.7.12.2\n\n",
+            "[2026-10-22 15:00:02.000] Send\nofcht massive aralex\n\n",
+            &format!("[2026-10-22 15:00:02.500] Receive\n{miss}\r\n\r\n\n"),
+            "[2026-10-22 15:00:09.000] Receive\n\r\nYou are no longer busy.\r\n\n",
+            "[2026-10-22 15:00:10.000] Send\nofcht massive aralex\n\n",
+            &format!("[2026-10-22 15:00:10.500] Receive\n{stun}\r\n{hit_head}\n"),
+            &format!("[2026-10-22 15:00:10.600] Receive\n{hit_tail}\r\n\r\n\n"),
+            "[2026-10-22 15:00:17.000] Receive\n\r\nYou are no longer busy.\r\n\n",
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn parses_raw_log_headers_directions_and_multiline_entries() {
+        let log = "[2026-10-22 15:00:00.000] Receive\nfirst\r\nsecond\r\n\n\
+                   [2026-10-22 15:00:01.250] Send\nlook\n\n\
+                   [2026-10-22 15:00:02.000] Receive\npartial line";
+        let (entries, malformed) = parse_raw_log(log, 0);
+        assert_eq!(malformed, 0);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].direction, RawLogDirection::Receive);
+        assert_eq!(entries[0].text, "first\r\nsecond\r\n");
+        assert_eq!(entries[1].direction, RawLogDirection::Send);
+        assert_eq!(entries[1].text, "look\n");
+        assert_eq!(entries[2].text, "partial line");
+        assert_eq!(entries[1].timestamp_ms - entries[0].timestamp_ms, 1250);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !entry.text.contains("] Receive"))
+        );
+    }
+
+    #[test]
+    fn raw_log_parser_drops_damaged_interleaved_entries() {
+        let log = "[2026-10-22 15:00:00.000] Receive\nok\r\n\n\
+                   [2026-10-22 15:00:02.222] Send[\nrocht\n\n\
+                   2026-10-22 15:00:02.221] Receive\nleaked?\n\n\
+                   [2026-10-22 15:00:03.000] Receive\nafter\r\n\n";
+        let (entries, malformed) = parse_raw_log(log, 0);
+        assert_eq!(malformed, 2);
+        let texts: Vec<_> = entries.iter().map(|entry| entry.text.as_str()).collect();
+        assert_eq!(texts, ["ok\r\n", "after\r\n"]);
+    }
+
+    #[test]
+    fn parses_logs_written_without_timestamps() {
+        let log = "Receive\nYou see a room.\r\n\nSend\nrocht\n\nReceive\n[Success: 8, Roll: 41] hit\r\n\n";
+        let start = log_start_ms_from_file_name("Iridine_RawLog_2026-10-22_15-00-00.log").unwrap();
+        let (entries, malformed) = parse_raw_log(log, start);
+        assert_eq!(malformed, 0);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].direction, RawLogDirection::Send);
+        assert_eq!(entries[1].text, "rocht\n");
+        assert!(entries[0].timestamp_ms > start && entries[2].timestamp_ms > entries[1].timestamp_ms);
+        assert!(log_start_ms_from_file_name("other.log").is_none());
+    }
+
+    #[test]
+    fn replay_matches_live_path_and_uses_log_time() {
+        let log = synthetic_log();
+        let (entries, _) = parse_raw_log(&log, 0);
+
+        // Live path: same helpers the connection reader and send_command call.
+        let live = Arc::new(Mutex::new(ParserState::default()));
+        let mut live_records = Vec::new();
+        for entry in &entries {
+            match entry.direction {
+                RawLogDirection::Receive => {
+                    let ingested = ingest_received_text(&mut live.lock().unwrap(), &entry.text);
+                    live_records.extend(ingested.action_updates);
+                }
+                RawLogDirection::Send if !is_login_handshake_send(&entry.text) => {
+                    let command = entry.text.trim_end();
+                    apply_parser_capture(&mut live.lock().unwrap(), command);
+                    begin_action_command(
+                        &live,
+                        &format!("live_command_{}", entry.timestamp_ms),
+                        command,
+                    )
+                    .unwrap();
+                    live_records.extend(take_action_updates(&mut live.lock().unwrap()));
+                }
+                RawLogDirection::Send => {}
+            }
+        }
+
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("replay-test-synthetic");
+        let logs = directory.join("logs");
+        let output = directory.join("out");
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(logs.join("Iridine_RawLog_2026-10-22_15-00-00.log"), &log).unwrap();
+        // Stale history must be cleared, but unrelated files must survive.
+        fs::create_dir_all(&output).unwrap();
+        fs::write(output.join("combat-offensive.jsonl"), "stale\n").unwrap();
+        fs::write(output.join("offensive-colors.json"), "{}").unwrap();
+
+        let summary = rebuild_action_history(&logs, &output, |_| {}).unwrap();
+        assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+        assert_eq!(summary.files, 1);
+        assert_eq!(summary.entries, 9);
+        assert!(output.join("offensive-colors.json").exists());
+
+        let written = fs::read_to_string(output.join("combat-offensive.jsonl")).unwrap();
+        assert!(!written.contains("stale"));
+        let mut replayed: BTreeMap<String, ActionRecord> = BTreeMap::new();
+        for line in written.lines() {
+            let record: ActionRecord = serde_json::from_str(line).unwrap();
+            replayed.insert(record.id.clone(), record);
+        }
+        let live_final = latest_action_updates(live_records);
+        assert_eq!(replayed.len(), live_final.len());
+        assert_eq!(summary.actions, live_final.len());
+        assert!(!live_final.is_empty());
+
+        let replayed: Vec<_> = {
+            let mut records: Vec<_> = replayed.into_values().collect();
+            records.sort_by_key(|record| record.sent_at_ms);
+            records
+        };
+        for (replayed, live) in replayed.iter().zip(&live_final) {
+            assert_eq!(
+                serde_json::to_value(&replayed.outcome).unwrap(),
+                serde_json::to_value(&live.outcome).unwrap()
+            );
+            assert_eq!(replayed.action_type, live.action_type);
+            assert_eq!(replayed.command, live.command);
+            assert_eq!(replayed.status, live.status);
+        }
+        let action = &replayed[1];
+        assert!(!replayed[0].outcome.caused_stun);
+        assert!(action.outcome.caused_stun);
+        assert_eq!(action.command, "ofcht massive aralex");
+        assert_eq!(action.sent_at_ms, entries[5].timestamp_ms);
+        assert_eq!(replayed[0].sent_at_ms, entries[2].timestamp_ms);
+        assert_eq!(summary.caused_stun, 1);
+        assert!(!output.join("action-history.jsonl").exists());
+        let _ = fs::remove_dir_all(&directory);
     }
 }

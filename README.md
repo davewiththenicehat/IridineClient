@@ -6,6 +6,8 @@ Web client for the game, The Eternal City
 Use **Connection → Verify Connection Status** to refresh the displayed
 connection state. **Connection → Reconnect** closes the current game socket,
 opens a new one, and restarts the login flow; log in again when prompted.
+**Connection → Disconnect** closes the game socket without reconnecting (it is
+disabled while not connected).
 
 ## View and fonts
 
@@ -58,7 +60,8 @@ condition-based wound, fatigue, satiation, hydration, and encumbrance informatio
 stance, busy, prone/standing, combat and stun changes; combat hit/miss and
 the Cunning Opportunist message. Action history attributes a stun only when a
 `#e12000` enemy-stun message (`<enemy name> is stunned!`) immediately precedes
-a successful offensive hit and contains the character's target. The target is
+an offensive action and contains the character's target (partial names match,
+and a missed follow-up strike in the same action still counts). The target is
 read from the opening sentence of the attack text (for example "into", "at",
 "toward", "across", "inside X's guard", or "kick X"), not from later sentences;
 a "no longer stunned" message does not count. The player's own `YOU ARE
@@ -137,8 +140,10 @@ records typed `noncombat.*`; `action.unclassified` records use
 ID, classified action type, target when applicable,
 parsed success/roll and combat flags, flattened pre-action character fields
 (including wielded items), the latest tracked target captured when the action
-completes, post-action fatigue, related parser events, and busy timing through
-`You are no longer busy.` The `target` field contains the character's tracked
+completes, post-action fatigue, related parser events, and busy timing: the busy
+period starts at the `[Success: N, Roll: N]` line (the game's "you are now busy")
+and ends at `You are no longer busy.` ("You will be busy for…" only appears when
+you act while already busy, so it is ignored for timing). The `target` field contains the character's tracked
 target. The Actions window displays timestamps in the computer's local time.
 A no-longer-busy response also completes an action when the latest
 parsed character state already says the character is not busy. The `action`
@@ -152,6 +157,30 @@ Room-wide damage messages are not copied into action history. Wound condition
 is tracked separately from the character's `cond` response. Unclassified
 combat actions use `combat.unclassified`; unclassified non-combat actions use
 `action.unclassified`.
+
+The Actions window shows 300 records at a time (use **Show more** for the next page); filters and sorting apply to the full history, which is loaded in full (up to the newest 100,000 records).
+
+Action history files are append-only while playing (a record is written when it starts, gets its result, and completes), and the latest line per action wins. At app startup and after a log replay, the files are compacted to one line per action. Unreadable lines (for example a torn last line after a crash) are skipped instead of blocking the load.
+
+**Developer → Parse logs to action history:** after changing action-history
+parsing code, use **Tools → Developer → Parse logs to action history** (it asks
+for confirmation) to clear the four action history files and rebuild them from
+the raw logs in the configured raw log folder (default
+`Documents\Iridine Client\Logs\Raw`). The tool replays raw logs through the live
+parser code: received entries go through the same receive path as live play and
+`Send` entries drive the same sent-command tracking, with the entry's log
+timestamp used as the clock, so recorded times and busy durations match the
+original session. Log header lines and blank entry separators are never fed to
+the parser. Logs written without timestamps (bare `Receive` / `Send` header lines)
+also replay: entries are ordered by position, starting at the session time in the
+file name (`Iridine_RawLog_YYYY-MM-DD_HH-MM-SS.log`) plus 1 ms per entry, so
+action dates are right but busy durations are not meaningful. Each log file is replayed with a fresh parser (one file is one app
+run); learned offensive colors carry across files, and `offensive-colors.json`
+is not modified. It is refused while connected to the game (use **Connection →
+Disconnect** first). Progress and a
+summary (files, lines, actions by category, errors, time) are shown in the
+menu, and the Actions window reloads when it finishes. Damaged (interleaved)
+log entries are skipped and counted rather than parsed.
 
 **Action creation rule:** an action is created ONLY when the server stream
 contains the pattern `\[Success: \d+, Roll: \d+\]`. A command sent by the
