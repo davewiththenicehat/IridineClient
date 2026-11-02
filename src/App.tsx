@@ -329,7 +329,7 @@ function isCommunicationText(text: string) {
     .replace(/&gt;/gi, ">")
     .trim()
     .replace(/^<\s*(you\s+think\s+aloud:[\s\S]*)\s*>$/i, "$1");
-  return /^(?:<[^>\r\n]*\bOOC\s*>\s*[^:\r\n]+,\s*["“]|<[^>\r\n]*\bthinks aloud:|you\s+think\s+aloud:|you\s+(?:say|ask|tell|whisper|shout|yell)(?:\s+(?:to\s+)?[^,\r\n]+)?\s*,\s*["“]|[^:\r\n]{1,160}\s+(?:says|asks|whispers|shouts|yells|yell|tells)(?:\s+(?:to\s+)?you)?,\s*["“]|you send the thought\b|you feel .+\bthink\b|a rumor is circulating around:)/i.test(normalizedText);
+  return /^(?:<[^>\r\n]*\bOOC\s*>\s*[^:\r\n]+,\s*["“]|<[^>\r\n]*\bthinks aloud:|you\s+think\s+aloud:|you\s+(?:say|ask|tell|whisper|shout|yell)(?:\s+(?:to\s+)?[^,\r\n]+)?\s*,\s*["“]|[^:\r\n]{1,160}\s+(?:says|asks|exclaims|whispers|shouts|yells|yell|tells)(?:\s+(?:to\s+)?[^,\r\n"“]{1,80})?,\s*["“]|you send the thought\b|you feel .+\bthink\b|a rumor is circulating around:)/i.test(normalizedText);
 }
 
 function mergeRawStreamEvents(...collections: RawStreamEvent[][]) {
