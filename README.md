@@ -37,6 +37,31 @@ view keeps the latest 1,000 traffic events, to keep long-running sessions
 responsive. When enabled, Play Text Logging and Raw Text Logging continue to
 write the full session to disk.
 
+## Mini map SKOOT messages
+
+Notes for future maintainers and AI runs. The code is `filterServerText` and
+`updateMapData` in `src/App.tsx`.
+
+- `SKOOT 6` carries room records (`x,y,size,#color,scale`) and `SKOOT 10`
+  carries exit records (`x,y,direction,open`). `SKOOT 7` is the compass
+  (direction,show|hide pairs); `SKOOT 8`/`9` are dropped.
+- The server sometimes splits a `SKOOT 6`/`10` message across several packets.
+  The continuation lines have no `SKOOT` prefix. `filterServerText` tracks the
+  last map message kind (room or exit) and appends continuation fragments
+  (lines matching a room/exit record, or a bare comma-separated run of record
+  characters) to that kind's last full message. The map then redraws from the
+  rebuilt string. The last kind is kept in `lastMapSkootKindRef`, so a
+  fragment arriving in a later chunk still joins the right message. Ordinary
+  text resets it. Fragments are hidden from the transcript.
+- Fragments are concatenated as-is with no added comma, because a split can
+  fall in the middle of a record.
+- A new `SKOOT 6` with no `SKOOT 10` in the same batch clears the stored
+  exits, so a room without exits does not show the previous room's exits.
+  An all-hidden `SKOOT 7` also suppresses and clears exits.
+- Editing `src/App.tsx` from PowerShell with `Set-Content` corrupts its
+  non-ASCII characters (icons, curly quotes). Use the editor tools or write
+  UTF-8 without a BOM.
+
 ## Parser and character state (Phase 3)
 
 Use **Tools → Character State** to inspect structured events and the

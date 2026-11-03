@@ -275,35 +275,49 @@ function parseSkoot7(text: string): CompassExits | null {
   return exits;
 }
 
-function filterServerText(text: string) {
+type MapSkootKind = "room" | "exit";
+type MapSkootEvent = { kind: MapSkootKind; append: boolean; text: string };
+
+// A continuation of a split SKOOT 6/10 message: one unbroken token of record characters.
+const skootFragmentPattern = /^[-\w#.]*(?:,[-\w#.]*)+$/;
+
+function filterServerText(text: string, previousKind: MapSkootKind | null = null) {
   const visibleLines: string[] = [];
   let compassExits: CompassExits | null = null;
-  let roomPayload: string | null = null;
-  let exitPayload: string | null = null;
-  const malformedRoomPayload: string[] = [];
-  const malformedExitPayload: string[] = [];
+  const mapEvents: MapSkootEvent[] = [];
+  let lastKind = previousKind;
   for (const line of text.split(/\r\n|\r|\n/)) {
     if (/^\s*SKOOT\s+[89]\b/i.test(line)) continue;
 
     const skoot7 = parseSkoot7(line);
     if (skoot7) compassExits = skoot7;
     else if (/^\s*SKOOT\s+6\b/i.test(line)) {
-      roomPayload = line;
+      lastKind = "room";
+      mapEvents.push({ kind: "room", append: false, text: line });
     } else if (/^\s*SKOOT\s+10\b/i.test(line)) {
-      exitPayload = line;
+      lastKind = "exit";
+      mapEvents.push({ kind: "exit", append: false, text: line });
     } else {
+      const trimmed = line.trim();
       roomRecordPattern.lastIndex = 0;
       const hasRoomRecord = roomRecordPattern.test(line);
       roomRecordPattern.lastIndex = 0;
       exitRecordPattern.lastIndex = 0;
       const hasExitRecord = exitRecordPattern.test(line);
       exitRecordPattern.lastIndex = 0;
-      if (hasRoomRecord) malformedRoomPayload.push(line);
-      if (hasExitRecord) malformedExitPayload.push(line);
-      if (!hasRoomRecord && !hasExitRecord) visibleLines.push(line);
+      const isFragment = skootFragmentPattern.test(trimmed);
+      if (lastKind && isFragment) {
+        mapEvents.push({ kind: lastKind, append: true, text: trimmed });
+      } else if (hasRoomRecord || hasExitRecord) {
+        lastKind = hasRoomRecord ? "room" : "exit";
+        mapEvents.push({ kind: lastKind, append: true, text: line });
+      } else {
+        if (trimmed) lastKind = null;
+        visibleLines.push(line);
+      }
     }
   }
-  return { visibleText: visibleLines.join("\n"), compassExits, roomPayload, exitPayload, malformedRoomPayload, malformedExitPayload };
+  return { visibleText: visibleLines.join("\n"), compassExits, mapEvents, lastKind };
 }
 
 function parseMapRooms(payload: string): MapRoom[] {
@@ -534,7 +548,7 @@ const RawStreamLineView = memo(function RawStreamLineView({
   rawWindow?: boolean;
 }) {
   return (
-    <span className={entry.direction === "Receive" ? "raw-receive" : "raw-send"}>
+    <span className={entry.direction === "Receive" ? "raw-receive" : "raw-send"} data-raw-id={entry.id}>
       {timestamps ? `[${rawWindow ? formatRawTimestamp(entry.timestamp_ms) : formatTimestamp(entry.timestamp_ms)}] ` : ""}
       {entry.direction}: {entry.text}
     </span>
@@ -1016,6 +1030,7 @@ function ClientApp() {
   const latestRoomSkootRef = useRef("");
   const latestExitSkootRef = useRef("");
   const suppressMapExitsRef = useRef(false);
+  const lastMapSkootKindRef = useRef<MapSkootKind | null>(null);
   const [rightSidebarWidth, setRightSidebarWidth] = useState(260);
   const [leftSidebarWidth, setLeftSidebarWidth] = useState(260);
   const [rightSidebarCollapsed, setRightSidebarCollapsed] = useState(false);
@@ -1098,22 +1113,30 @@ function ClientApp() {
       }
     }
 
-    if (filtered.roomPayload !== null) {
-      latestRoomSkootRef.current = filtered.roomPayload;
-      setMapRooms(parseMapRooms(latestRoomSkootRef.current));
+    lastMapSkootKindRef.current = filtered.lastKind;
+    const hasNewExits = filtered.mapEvents.some((event) => event.kind === "exit" && !event.append);
+    let roomsChanged = false;
+    let exitsChanged = false;
+    for (const event of filtered.mapEvents) {
+      if (event.kind === "room") {
+        if (event.append) {
+          latestRoomSkootRef.current += event.text;
+        } else {
+          latestRoomSkootRef.current = event.text;
+          // A new room without its own exit message must not keep the previous room's exits.
+          if (!hasNewExits && latestExitSkootRef.current) {
+            latestExitSkootRef.current = "";
+            exitsChanged = true;
+          }
+        }
+        roomsChanged = true;
+      } else if (!suppressMapExitsRef.current) {
+        latestExitSkootRef.current = event.append ? latestExitSkootRef.current + event.text : event.text;
+        exitsChanged = true;
+      }
     }
-    if (filtered.malformedRoomPayload.length) {
-      latestRoomSkootRef.current += `,${filtered.malformedRoomPayload.join(",")}`;
-      setMapRooms(parseMapRooms(latestRoomSkootRef.current));
-    }
-    if (!suppressMapExitsRef.current && filtered.exitPayload !== null) {
-      latestExitSkootRef.current = filtered.exitPayload;
-      setMapExits(parseMapExits(latestExitSkootRef.current));
-    }
-    if (!suppressMapExitsRef.current && filtered.malformedExitPayload.length) {
-      latestExitSkootRef.current += `,${filtered.malformedExitPayload.join(",")}`;
-      setMapExits(parseMapExits(latestExitSkootRef.current));
-    }
+    if (roomsChanged) setMapRooms(parseMapRooms(latestRoomSkootRef.current));
+    if (exitsChanged || suppressMapExitsRef.current) setMapExits(parseMapExits(latestExitSkootRef.current));
   }
 
   const activeCharacter = parserSnapshot?.characters.find(
@@ -1137,7 +1160,7 @@ function ClientApp() {
       if (isMomentumBuildingCommand(commandToSend)) showMomentumStatus();
       setInputMode(result.input_mode);
       if (result.text) {
-        const filtered = filterServerText(result.text);
+        const filtered = filterServerText(result.text, lastMapSkootKindRef.current);
         if (filtered.compassExits) setCompassExits(filtered.compassExits);
         updateMapData(filtered);
         if (filtered.visibleText) {
@@ -1341,7 +1364,7 @@ function ClientApp() {
 
     listen<ServerOutput>("game-output", (event) => {
       const payload = event.payload;
-      const filtered = filterServerText(payload.text);
+      const filtered = filterServerText(payload.text, lastMapSkootKindRef.current);
 
       if (filtered.compassExits) {
         setCompassExits(filtered.compassExits);
@@ -2149,6 +2172,19 @@ function RawStreamWindow() {
   const [autoScroll, setAutoScroll] = useState(true);
   const rawContentRef = useRef<HTMLPreElement | null>(null);
   const scrollTopRef = useRef(0);
+  const anchorRef = useRef<{ id: string; top: number } | null>(null);
+
+  function captureAnchor(content: HTMLElement) {
+    const containerTop = content.getBoundingClientRect().top;
+    for (const element of content.querySelectorAll<HTMLElement>("[data-raw-id]")) {
+      const rect = element.getBoundingClientRect();
+      if (rect.bottom > containerTop) {
+        anchorRef.current = { id: element.dataset.rawId ?? "", top: rect.top - containerTop };
+        return;
+      }
+    }
+    anchorRef.current = null;
+  }
 
   useEffect(() => {
     let active = true;
@@ -2181,7 +2217,18 @@ function RawStreamWindow() {
       content.scrollTop = content.scrollHeight;
       scrollTopRef.current = content.scrollTop;
     } else {
-      content.scrollTop = scrollTopRef.current;
+      const anchor = anchorRef.current;
+      const element = anchor
+        ? content.querySelector<HTMLElement>(`[data-raw-id="${anchor.id}"]`)
+        : null;
+      if (anchor && element) {
+        const top = element.getBoundingClientRect().top - content.getBoundingClientRect().top;
+        content.scrollTop += top - anchor.top;
+      } else {
+        content.scrollTop = scrollTopRef.current;
+      }
+      scrollTopRef.current = content.scrollTop;
+      captureAnchor(content);
     }
   }, [entries, autoScroll]);
 
@@ -2199,7 +2246,10 @@ function RawStreamWindow() {
       <pre
         ref={rawContentRef}
         className="raw-content"
-        onScroll={(event) => { scrollTopRef.current = event.currentTarget.scrollTop; }}
+        onScroll={(event) => {
+          scrollTopRef.current = event.currentTarget.scrollTop;
+          captureAnchor(event.currentTarget);
+        }}
       >{entries.map((entry, index) => (
         <RawStreamLineView key={`${entry.timestamp_ms}-${entry.direction}-${index}`} entry={entry} timestamps={timestamps} rawWindow />
       ))}</pre>
