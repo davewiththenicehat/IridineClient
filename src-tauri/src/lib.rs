@@ -3801,6 +3801,11 @@ fn connect_to_game(
         Ok(stream) => {
             let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            // Keep idle connections alive through NAT/firewall idle timeouts.
+            let keepalive = socket2::TcpKeepalive::new()
+                .with_time(Duration::from_secs(30))
+                .with_interval(Duration::from_secs(15));
+            let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
 
             let reader_stream = stream
                 .try_clone()
