@@ -321,6 +321,30 @@ function filterServerText(text: string, previousKind: MapSkootKind | null = null
   return { visibleText: visibleLines.join("\n"), compassExits, mapEvents, lastKind };
 }
 
+const CYCLE_SKIP_MAX_LINES = 40;
+
+// Hides the "Previous Week Info:" block of @cycle output. The block can span stream chunks,
+// so skipping state is carried between calls.
+function filterCycleText(text: string, skipState: { skipping: boolean; skipped: number }) {
+  const kept: string[] = [];
+  for (const line of text.split("\n")) {
+    const plain = line.replace(/<[^>]*>/g, "").trim();
+    if (!skipState.skipping && /^Previous Week Info:/i.test(plain)) {
+      skipState.skipping = true;
+      skipState.skipped = 0;
+    }
+    if (skipState.skipping) {
+      skipState.skipped += 1;
+      if (/^Previous Total Actions Used:/i.test(plain) || skipState.skipped > CYCLE_SKIP_MAX_LINES) {
+        skipState.skipping = false;
+      }
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join("\n");
+}
+
 function parseMapRooms(payload: string): MapRoom[] {
   const rooms: MapRoom[] = [];
   for (const match of payload.matchAll(roomRecordPattern)) {
@@ -514,8 +538,10 @@ function renderGameText(text: string): ReactNode {
     // Stream chunks can contain the closing half of a <pre> block only.
     // Preserve that boundary instead of letting the HTML parser discard it.
     .replace(/<\/pre>/gi, "<br />");
-  const document = new DOMParser().parseFromString(normalizedText, "text/html");
-  return Array.from(document.body.childNodes).map((node, index) => (
+  // The HTML parser drops whitespace at the very start of a document, which removed the
+  // indentation of any chunk beginning with spaces. A leading element keeps it.
+  const document = new DOMParser().parseFromString(`<span></span>${normalizedText}`, "text/html");
+  return Array.from(document.body.childNodes).slice(1).map((node, index) => (
     <span key={index}>{renderTextNode(node)}</span>
   ));
 }
@@ -1015,6 +1041,7 @@ function ClientApp() {
   const [rawTimestamps, setRawTimestamps] = useState(() => localStorage.getItem("iridine.rawTimestamps") === "true");
   const [displayTimestamps, setDisplayTimestamps] = useState(() => localStorage.getItem("iridine.displayTimestamps") === "true");
   const [communicationsOnly, setCommunicationsOnly] = useState(() => localStorage.getItem("iridine.communicationsOnly") === "true");
+  const [showFullCycle, setShowFullCycle] = useState(() => localStorage.getItem("iridine.showFullCycle") === "true");
   const [transcriptFontFamily, setTranscriptFontFamily] = useState(() => localStorage.getItem("iridine.transcriptFontFamily") || 'Consolas, "Courier New", monospace');
   const [transcriptFontSize, setTranscriptFontSize] = useState(() => readFontSizePreference("iridine.transcriptFontSize", 16));
   const [menuFontFamily, setMenuFontFamily] = useState(() => localStorage.getItem("iridine.menuFontFamily") || 'Consolas, "Courier New", monospace');
@@ -1053,6 +1080,8 @@ function ClientApp() {
   const resizingCommunications = useRef<{ startY: number; startHeight: number } | null>(null);
   const momentumHideTimeoutRef = useRef<number | null>(null);
   const communicationsOnlyRef = useRef(communicationsOnly);
+  const showFullCycleRef = useRef(showFullCycle);
+  const cycleSkipStateRef = useRef({ skipping: false, skipped: 0 });
 
   const textWindowRef = useRef<HTMLElement | null>(null);
   const transcriptAtBottomRef = useRef(true);
@@ -1067,6 +1096,7 @@ function ClientApp() {
   inputModeRef.current = inputMode;
   connectionStatusRef.current = connectionStatus;
   communicationsOnlyRef.current = communicationsOnly;
+  showFullCycleRef.current = showFullCycle;
 
   useEffect(() => {
     if (openMenu === null) return;
@@ -1214,7 +1244,9 @@ function ClientApp() {
     return (await runtime.submitQueuedCommand(commandToSend, source, reason)) === "sent";
   }
 
-  function appendGameOutput(text: string) {
+  function appendGameOutput(rawText: string) {
+    const text = showFullCycleRef.current ? rawText : filterCycleText(rawText, cycleSkipStateRef.current);
+    if (!text) return;
     const momentumUpdates = getMomentumUpdates(text);
     if (momentumUpdates.length > 0) {
       setMomentum((current) => momentumUpdates.reduce<number>(
@@ -1712,6 +1744,12 @@ function ClientApp() {
     }
   }
 
+  function saveShowFullCycle(enabled: boolean) {
+    showFullCycleRef.current = enabled;
+    setShowFullCycle(enabled);
+    localStorage.setItem("iridine.showFullCycle", String(enabled));
+  }
+
   function saveScreenLogTimestamps(enabled: boolean) {
     setScreenLogTimestamps(enabled);
     localStorage.setItem("iridine.screenLogTimestamps", String(enabled));
@@ -1825,6 +1863,7 @@ function ClientApp() {
                   </button>
                   <label className="dropdown-check"><input type="checkbox" checked={displayTimestamps} onChange={(event) => saveDisplayTimestamps(event.target.checked)} /> Display timestamps</label>
                   <label className="dropdown-check"><input type="checkbox" checked={communicationsOnly} onChange={(event) => saveCommunicationsOnly(event.target.checked)} /> Show communications in COMMUNICATIONS display only.</label>
+                  <label className="dropdown-check"><input type="checkbox" checked={showFullCycle} onChange={(event) => saveShowFullCycle(event.target.checked)} /> Show full @cycle message</label>
                   <fieldset className="font-settings">
                     <legend>Font</legend>
                     <label>
