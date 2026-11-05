@@ -3601,6 +3601,20 @@ fn start_reader_thread(
     login_phase: Arc<Mutex<LoginPhase>>,
     parser: Arc<Mutex<ParserState>>,
 ) {
+    // The raw log shows the server holds output until it receives client data (a 27s
+    // gap ended the instant a command was sent). A telnet NOP nudges it while idle.
+    if let Ok(mut nudge_stream) = reader_stream.try_clone() {
+        let nudge_generation = connection_generation.clone();
+        thread::spawn(move || {
+            while nudge_generation.load(Ordering::SeqCst) == generation {
+                thread::sleep(Duration::from_millis(750));
+                if nudge_stream.write_all(&[0xFF, 0xF1]).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     thread::spawn(move || {
         let mut buffer = [0_u8; 4096];
         let mut stats_requested = false;
@@ -3800,7 +3814,9 @@ fn connect_to_game(
     match TcpStream::connect(&address) {
         Ok(stream) => {
             let _ = stream.set_nodelay(true);
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            // No read timeout: on Windows a timed-out recv leaves the socket state
+            // indeterminate and can drop data after idle periods. Disconnect uses
+            // shutdown() to wake the blocking reader.
             // Keep idle connections alive through NAT/firewall idle timeouts.
             let keepalive = socket2::TcpKeepalive::new()
                 .with_time(Duration::from_secs(30))
