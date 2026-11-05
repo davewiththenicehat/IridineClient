@@ -469,6 +469,8 @@ min-height: 0; }
 .minimap-svg { display: block; width: 100%; max-width: 100%; height: auto; aspect-ratio: 1; background: #111719; }
 .minimap-background { fill: #111719; }
 .minimap-room { fill: #bfc4c2; stroke: #d4e1d8; stroke-width: 1; vector-effect: non-scaling-stroke; }
+.minimap-room-terrain { stroke: rgba(8, 12, 14, .6); }
+.minimap-player-halo { fill: rgba(244, 241, 230, .8); stroke: #111719; stroke-width: .6; }
 .minimap-exit-line { stroke-width: 2; vector-effect: non-scaling-stroke; }
 .minimap-exit-open { stroke: #d6dad8; }
 .minimap-exit-closed { stroke: #818b89; }

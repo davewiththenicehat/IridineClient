@@ -1,8 +1,9 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
+import { MiniMapTerrainDefs, assignRoomTerrain, parseQuickDescription, terrainPatternId, type QuickDescription } from "./minimapTerrain";
 import "./App.css";
 
 type ReplayProgress = {
@@ -620,21 +621,29 @@ function CompassModule({ exits, onMove }: { exits: CompassExits; onMove: (direct
   );
 }
 
-function MiniMap({ rooms, exits }: { rooms: MapRoom[]; exits: MapExit[] }) {
+function MiniMap({ rooms, exits, description }: { rooms: MapRoom[]; exits: MapExit[]; description: QuickDescription | null }) {
+  const terrains = useMemo(() => assignRoomTerrain(rooms, description), [rooms, description]);
   return <section className="module minimap-module" aria-label="Mini map">
     <div className="module-header"><span>Mini map</span></div>
     <svg className="minimap-svg" viewBox="0 0 240 240" aria-label="Nearby rooms and exits">
+      <MiniMapTerrainDefs />
       <rect width="240" height="240" className="minimap-background" />
       {rooms.map((room, index) => {
         const current = room.color.toLowerCase() === "#ff0000";
         const roomX = room.x + 122;
         const roomY = room.y + 122;
         const roomSize = Math.max(2, room.size - 4);
+        const terrain = terrains[index];
+        const patternId = terrain ? terrainPatternId(terrain.kind) : null;
         return <g key={index}>
-          <rect x={roomX} y={roomY} width={roomSize} height={roomSize} className="minimap-room" />
-          {current && <g className="minimap-helmet" transform={`translate(${roomX + roomSize / 2}, ${roomY + roomSize / 2}) scale(${Math.max(.5, Math.min(.8, roomSize / 12))})`}>
-            <circle cx="0" cy="-3" r="2" />
-            <path d="M-4 5C-4 1-3-1 0-1C3-1 4 1 4 5L2 4L0 5L-2 4Z" />
+          <rect x={roomX} y={roomY} width={roomSize} height={roomSize} className={terrain ? "minimap-room minimap-room-terrain" : "minimap-room"} style={terrain ? { fill: terrain.fill } : undefined} />
+          {patternId && <rect x={roomX} y={roomY} width={roomSize} height={roomSize} fill={`url(#${patternId})`} pointerEvents="none" />}
+          {current && <g transform={`translate(${roomX + roomSize / 2}, ${roomY + roomSize / 2}) scale(${Math.max(.5, Math.min(.8, roomSize / 12))})`}>
+            {terrain && <circle r="6.2" className="minimap-player-halo" />}
+            <g className="minimap-helmet">
+              <circle cx="0" cy="-3" r="2" />
+              <path d="M-4 5C-4 1-3-1 0-1C3-1 4 1 4 5L2 4L0 5L-2 4Z" />
+            </g>
           </g>}
         </g>;
       })}
@@ -785,12 +794,13 @@ function AutomationPreview({
   );
 }
 
-function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCollapse, automation }: {
+function Sidebar({ side, exits, onMove, rooms, mapExits, quickDescription = null, lines, rawStream, onCollapse, automation }: {
   side: "left" | "right";
   exits: CompassExits;
   onMove: (direction: CompassDirection) => void;
   rooms: MapRoom[];
   mapExits: MapExit[];
+  quickDescription?: QuickDescription | null;
   lines: OutputLine[];
   rawStream: RawStreamEvent[];
   onCollapse?: () => void;
@@ -821,7 +831,7 @@ function Sidebar({ side, exits, onMove, rooms, mapExits, lines, rawStream, onCol
             <div className="sidebar-label">NAVIGATION</div>
           </div>
           <CompassModule exits={exits} onMove={onMove} />
-          <MiniMap rooms={rooms} exits={mapExits} />
+          <MiniMap rooms={rooms} exits={mapExits} description={quickDescription} />
         </>
       ) : (
         <>
@@ -1028,6 +1038,9 @@ function ClientApp() {
   const [mapRooms, setMapRooms] = useState<MapRoom[]>([]);
   const [mapExits, setMapExits] = useState<MapExit[]>([]);
   const latestRoomSkootRef = useRef("");
+  const [quickDescription, setQuickDescription] = useState<QuickDescription | null>(null);
+  const quickDescriptionBufferRef = useRef("");
+  const quickDescriptionStateRef = useRef({ receivedAt: 0, consumed: true });
   const latestExitSkootRef = useRef("");
   const suppressMapExitsRef = useRef(false);
   const lastMapSkootKindRef = useRef<MapSkootKind | null>(null);
@@ -1111,6 +1124,20 @@ function ClientApp() {
         latestExitSkootRef.current = "";
         setMapExits([]);
       }
+    }
+
+    const quick = parseQuickDescription(quickDescriptionBufferRef.current + filtered.visibleText);
+    quickDescriptionBufferRef.current = quick.pending;
+    const quickState = quickDescriptionStateRef.current;
+    if (quick.description) {
+      setQuickDescription(quick.description);
+      quickState.receivedAt = Date.now();
+      quickState.consumed = false;
+    }
+    // The description normally precedes its room list; reuse it once, otherwise the room (e.g. a dark one) has none.
+    if (filtered.mapEvents.some((event) => event.kind === "room" && !event.append)) {
+      if (quickState.consumed || Date.now() - quickState.receivedAt > 1500) setQuickDescription(null);
+      quickState.consumed = true;
     }
 
     lastMapSkootKindRef.current = filtered.lastKind;
@@ -1911,7 +1938,7 @@ function ClientApp() {
             </button>
           ) : (
             <>
-              <Sidebar side="left" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} lines={lines} rawStream={rawStream} onCollapse={() => setLeftSidebarCollapsed(true)} />
+              <Sidebar side="left" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} quickDescription={quickDescription} lines={lines} rawStream={rawStream} onCollapse={() => setLeftSidebarCollapsed(true)} />
               <div
                 className="sidebar-resize-handle sidebar-resize-handle-right"
                 role="separator"
