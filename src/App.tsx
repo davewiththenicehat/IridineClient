@@ -4383,7 +4383,7 @@ function AutomationSettingsWindow() {
                 onChange={(event) => setSelectedTriggerId(Number(event.target.value))}
               >
                 {priorityOrderedTriggers.map((trigger) => (
-                  <option key={trigger.id} value={trigger.id}>Priority {trigger.priority}: Then {trigger.name || "Untitled trigger"}</option>
+                  <option key={trigger.id} value={trigger.id}>Priority {trigger.priority}: {trigger.name || "Untitled trigger"}</option>
                 ))}
                 {!selectedTrigger && <option value="">No triggers</option>}
               </select>
