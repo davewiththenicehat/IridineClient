@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
-import { MiniMapTerrainDefs, assignRoomTerrain, parseQuickDescription, terrainPatternId, type QuickDescription } from "./minimapTerrain";
+import { MiniMapTerrainDefs, MiniMapTerrainOverlay, assignRoomTerrain, parseQuickDescription, type QuickDescription } from "./minimapTerrain";
 import "./App.css";
 
 type ReplayProgress = {
@@ -660,10 +660,9 @@ function MiniMap({ rooms, exits, description }: { rooms: MapRoom[]; exits: MapEx
         const roomY = room.y + 122;
         const roomSize = Math.max(2, room.size - 4);
         const terrain = terrains[index];
-        const patternId = terrain ? terrainPatternId(terrain.kind) : null;
         return <g key={index}>
           <rect x={roomX} y={roomY} width={roomSize} height={roomSize} className={terrain ? "minimap-room minimap-room-terrain" : "minimap-room"} style={terrain ? { fill: terrain.fill } : undefined} />
-          {patternId && <rect x={roomX} y={roomY} width={roomSize} height={roomSize} fill={`url(#${patternId})`} pointerEvents="none" />}
+          {terrain && <MiniMapTerrainOverlay kind={terrain.kind} x={roomX} y={roomY} size={roomSize} />}
           {current && <g transform={`translate(${roomX + roomSize / 2}, ${roomY + roomSize / 2}) scale(${Math.max(.5, Math.min(.8, roomSize / 12))})`}>
             {terrain && <circle r="6.2" className="minimap-player-halo" />}
             <g className="minimap-helmet">
