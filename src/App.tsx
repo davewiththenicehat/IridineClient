@@ -2353,6 +2353,7 @@ function openActionHistoryWindow() {
 // Memory cap for the Actions window; the list renders in pages so the cap can be large.
 const MAX_ACTION_HISTORY_RECORDS = 100000;
 const ACTION_HISTORY_PAGE_SIZE = 300;
+const ACTION_HISTORY_LOAD_BATCH_SIZE = 500;
 
 function mergeActionRecords(existing: ActionRecord[], incoming: ActionRecord[]) {
   const records = new Map(existing.map((record) => [record.id, record]));
@@ -2412,6 +2413,9 @@ function ActionHistoryWindow() {
   const [filterBrokeBone, setFilterBrokeBone] = useState<ActionHistoryBooleanFilter>("any");
   const [filterPlayerStunned, setFilterPlayerStunned] = useState<ActionHistoryBooleanFilter>("any");
   const [loading, setLoading] = useState(true);
+  const pendingHistoryUpdatesRef = useRef<Map<string, ActionRecord> | null>(null);
+  const historyLoadRef = useRef<Promise<void> | null>(null);
+  const mountedRef = useRef(false);
   const [shownCount, setShownCount] = useState(ACTION_HISTORY_PAGE_SIZE);
   useEffect(() => {
     setShownCount(ACTION_HISTORY_PAGE_SIZE);
@@ -2425,12 +2429,17 @@ function ActionHistoryWindow() {
     { id: "combat-defense", label: "Combat Defense" },
     { id: "noncombat", label: "Non-combat" },
   ];
-  const actionTypes = [...new Set(
+  const actionTypes = useMemo(() => [...new Set(
     records
       .filter((record) => getActionHistoryTab(record) === activeTab)
       .map((record) => record.actionType),
-  )].sort((a, b) => a.localeCompare(b));
-  const filteredRecords = records.filter((record) => {
+  )].sort((a, b) => a.localeCompare(b)), [records, activeTab]);
+  const tabCounts = useMemo(() => {
+    const counts: Record<ActionHistoryTab, number> = { "combat-offensive": 0, "combat-defense": 0, noncombat: 0 };
+    for (const record of records) counts[getActionHistoryTab(record)]++;
+    return counts;
+  }, [records]);
+  const visibleRecords = useMemo(() => records.filter((record) => {
     if (getActionHistoryTab(record) !== activeTab) return false;
     if (filterStartDate && record.sentAtMs < new Date(`${filterStartDate}T00:00:00`).getTime()) return false;
     if (filterEndDate && record.sentAtMs > new Date(`${filterEndDate}T23:59:59.999`).getTime()) return false;
@@ -2455,8 +2464,7 @@ function ActionHistoryWindow() {
       return false;
     }
     return true;
-  });
-  const visibleRecords = [...filteredRecords].sort((a, b) => {
+  }).sort((a, b) => {
     const direction = sortDirection === "newest" ? -1 : 1;
     if (sortBy === "character") {
       const characterOrder = (a.character ?? "").localeCompare(b.character ?? "");
@@ -2466,7 +2474,12 @@ function ActionHistoryWindow() {
       if (typeOrder !== 0) return typeOrder;
     }
     return (a.sentAtMs - b.sentAtMs) * direction;
-  });
+  }), [
+    records, activeTab, filterStartDate, filterEndDate, filterActionType, filterHit,
+    filterSuccessComparison, filterSuccessValue, filterAction, filterDamage, filterCrit,
+    filterStun, filterBrokeBone, filterPlayerStunned, filterBleeding, filterTriggeredCo,
+    sortBy, sortDirection,
+  ]);
   const booleanFilterOptions: { value: ActionHistoryBooleanFilter; label: string }[] = [
     { value: "any", label: "Any" },
     { value: "true", label: "Yes" },
@@ -2486,31 +2499,79 @@ function ActionHistoryWindow() {
   );
 
   async function refreshHistory() {
-    setLoading(true);
-    // Let the loading message paint before the large load starts.
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    while (historyLoadRef.current) {
+      await historyLoadRef.current;
+      if (!mountedRef.current) return;
+    }
+    const load = loadHistory();
+    historyLoadRef.current = load;
     try {
-      const history = await invoke<ActionRecord[]>("get_action_history");
-      setRecords((current) => mergeActionRecords(history, current));
-      setError(null);
-    } catch (reason) {
-      setError(`Could not refresh action history: ${String(reason)}`);
+      await load;
     } finally {
-      setLoading(false);
+      if (historyLoadRef.current === load) historyLoadRef.current = null;
+    }
+  }
+
+  async function loadHistory() {
+    setLoading(true);
+    const pending = new Map<string, ActionRecord>();
+    pendingHistoryUpdatesRef.current = pending;
+    let snapshotId: number | null = null;
+    try {
+      const snapshot = await invoke<{ id: number; count: number }>("begin_action_history_load");
+      snapshotId = snapshot.id;
+      const history: ActionRecord[] = [];
+      for (let offset = 0; offset < snapshot.count; offset += ACTION_HISTORY_LOAD_BATCH_SIZE) {
+        if (!mountedRef.current) return;
+        const batch = await invoke<ActionRecord[]>("get_action_history_batch", { id: snapshot.id, offset });
+        if (batch.length !== Math.min(ACTION_HISTORY_LOAD_BATCH_SIZE, snapshot.count - offset)) {
+          throw new Error("Action history returned an incomplete batch.");
+        }
+        history.push(...batch);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+      if (mountedRef.current) {
+        setRecords(pending.size ? mergeActionRecords(history, [...pending.values()]) : history);
+        setError(null);
+      }
+    } catch (reason) {
+      if (mountedRef.current) {
+        setRecords((current) => mergeActionRecords(current, [...pending.values()]));
+        setError(`Could not refresh action history: ${String(reason)}`);
+      }
+    } finally {
+      pendingHistoryUpdatesRef.current = null;
+      if (snapshotId !== null) {
+        try {
+          await invoke("release_action_history_snapshot", { id: snapshotId });
+        } catch (reason) {
+          if (mountedRef.current) setError(`Could not release action history snapshot: ${String(reason)}`);
+          else console.error("Could not release action history snapshot:", reason);
+        }
+      }
+      if (mountedRef.current) setLoading(false);
     }
   }
 
   useEffect(() => {
     let active = true;
+    mountedRef.current = true;
     let unlistenRecord: (() => void) | undefined;
     let unlistenError: (() => void) | undefined;
     void listen<ActionRecord>("action-record", (event) => {
-      setRecords((current) => mergeActionRecords(current, [event.payload]));
+      if (pendingHistoryUpdatesRef.current) pendingHistoryUpdatesRef.current.set(event.payload.id, event.payload);
+      else setRecords((current) => mergeActionRecords(current, [event.payload]));
     }).then((cleanup) => {
-      if (active) unlistenRecord = cleanup;
+      if (active) {
+        unlistenRecord = cleanup;
+        void refreshHistory();
+      }
       else cleanup();
     }).catch((reason) => {
-      if (active) setError(`Could not subscribe to action history updates: ${String(reason)}`);
+      if (active) {
+        setError(`Could not subscribe to action history updates: ${String(reason)}`);
+        setLoading(false);
+      }
     });
     void listen<string>("action-history-error", (event) => {
       setError(`Action history error: ${event.payload}`);
@@ -2520,19 +2581,9 @@ function ActionHistoryWindow() {
     }).catch((reason) => {
       if (active) setError(`Could not subscribe to action history errors: ${String(reason)}`);
     });
-    void refreshHistory();
     let unlistenRebuilt: (() => void) | undefined;
-    void listen("action-history-rebuilt", async () => {
-      setLoading(true);
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      try {
-        setRecords(await invoke<ActionRecord[]>("get_action_history"));
-        setError(null);
-      } catch (reason) {
-        setError(`Could not reload rebuilt action history: ${String(reason)}`);
-      } finally {
-        setLoading(false);
-      }
+    void listen("action-history-rebuilt", () => {
+      void refreshHistory();
     }).then((cleanup) => {
       if (active) unlistenRebuilt = cleanup;
       else cleanup();
@@ -2541,6 +2592,7 @@ function ActionHistoryWindow() {
     });
     return () => {
       active = false;
+      mountedRef.current = false;
       unlistenRecord?.();
       unlistenError?.();
       unlistenRebuilt?.();
@@ -2565,7 +2617,7 @@ function ActionHistoryWindow() {
             className={activeTab === tab.id ? "action-history-tab action-history-tab-active" : "action-history-tab"}
             onClick={() => setActiveTab(tab.id)}
           >
-            {tab.label} ({records.filter((record) => getActionHistoryTab(record) === tab.id).length})
+            {tab.label} ({tabCounts[tab.id]})
           </button>
         ))}
       </div>
@@ -2666,7 +2718,7 @@ function ActionHistoryWindow() {
             {booleanFilterSelect("Broke bone", filterBrokeBone, setFilterBrokeBone)}
             <div className="action-history-control">
               <span>Matching actions</span>
-              <strong>{visibleRecords.length} of {records.filter((record) => getActionHistoryTab(record) === activeTab).length}</strong>
+              <strong>{visibleRecords.length} of {tabCounts[activeTab]}</strong>
             </div>
           </div>
         )}

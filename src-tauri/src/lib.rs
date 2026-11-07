@@ -413,6 +413,8 @@ static LOGGING_SETTINGS: OnceLock<Mutex<LoggingSettings>> = OnceLock::new();
 static CHATGPT_BRIDGE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 static AUDIT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ACTION_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static ACTION_HISTORY_SNAPSHOT: OnceLock<Mutex<Option<(u64, Vec<ActionRecord>)>>> = OnceLock::new();
+static NEXT_ACTION_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_COMMAND_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -446,14 +448,6 @@ fn legacy_audit_file_path(app: &AppHandle) -> Result<std::path::PathBuf, String>
         .app_data_dir()
         .map_err(|error| format!("Could not locate application data folder: {}", error))?;
     Ok(directory.join("automation-history.jsonl"))
-}
-
-fn action_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    let directory = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
-    Ok(directory.join("action-history.jsonl"))
 }
 
 fn offensive_color_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
@@ -491,30 +485,6 @@ fn persist_offensive_colors(
         .map_err(|error| format!("Could not serialize offensive action colors: {}", error))?;
     fs::write(path, json)
         .map_err(|error| format!("Could not save offensive action color: {}", error))
-}
-
-fn combat_offensive_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    let directory = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
-    Ok(directory.join("combat-offensive.jsonl"))
-}
-
-fn combat_defensive_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    let directory = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
-    Ok(directory.join("combat-defensive.jsonl"))
-}
-
-fn noncombat_history_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    let directory = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("Could not locate application data folder: {}", error))?;
-    Ok(directory.join("noncombat.jsonl"))
 }
 
 fn automation_directory(app: &AppHandle, kind: &str) -> Result<std::path::PathBuf, String> {
@@ -998,32 +968,47 @@ fn get_audit_history(app: AppHandle) -> Result<Vec<AuditEvent>, String> {
 }
 
 const MAX_ACTION_HISTORY_RECORDS: usize = 100_000;
+const ACTION_HISTORY_BATCH_SIZE: usize = 500;
 
-#[tauri::command]
-fn get_action_history(app: AppHandle) -> Result<Vec<ActionRecord>, String> {
+type ActionHistoryFileSnapshot = (std::path::PathBuf, fs::File, u64);
+
+fn snapshot_action_history_files(
+    directory: &std::path::Path,
+) -> Result<Vec<ActionHistoryFileSnapshot>, String> {
     let _guard = ACTION_WRITE_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
         .map_err(|_| "Could not lock action history.".to_string())?;
-    let mut latest = BTreeMap::new();
-    for path in [
-        action_history_path(&app)?,
-        combat_offensive_history_path(&app)?,
-        combat_defensive_history_path(&app)?,
-        noncombat_history_path(&app)?,
+    let mut files = Vec::new();
+    for name in [
+        "action-history.jsonl",
+        "combat-offensive.jsonl",
+        "combat-defensive.jsonl",
+        "noncombat.jsonl",
     ] {
+        let path = directory.join(name);
         let file = match fs::File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
-                return Err(format!(
-                    "Could not read action history {}: {}",
-                    path.display(),
-                    error
-                ));
+                return Err(format!("Could not read action history {}: {}", path.display(), error));
             }
         };
-        for (index, line) in BufReader::new(file).lines().enumerate() {
+        let length = file
+            .metadata()
+            .map_err(|error| format!("Could not inspect action history {}: {}", path.display(), error))?
+            .len();
+        files.push((path, file, length));
+    }
+    Ok(files)
+}
+
+fn read_action_history_files(
+    files: Vec<ActionHistoryFileSnapshot>,
+) -> Result<Vec<ActionRecord>, String> {
+    let mut latest = BTreeMap::new();
+    for (path, file, length) in files {
+        for (index, line) in BufReader::new(file.take(length)).lines().enumerate() {
             let line = line.map_err(|error| {
                 format!(
                     "Could not read action history {} line {}: {}",
@@ -1050,6 +1035,76 @@ fn get_action_history(app: AppHandle) -> Result<Vec<ActionRecord>, String> {
         records.drain(..records.len() - MAX_ACTION_HISTORY_RECORDS);
     }
     Ok(records)
+}
+
+fn read_action_history(directory: &std::path::Path) -> Result<Vec<ActionRecord>, String> {
+    read_action_history_files(snapshot_action_history_files(directory)?)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionHistorySnapshotInfo {
+    id: u64,
+    count: usize,
+}
+
+#[tauri::command]
+async fn begin_action_history_load(app: AppHandle) -> Result<ActionHistorySnapshotInfo, String> {
+    let directory = app_data_directory(&app)?;
+    let records = tauri::async_runtime::spawn_blocking(move || read_action_history(&directory))
+        .await
+        .map_err(|error| format!("Action history loading failed: {}", error))??;
+    let mut snapshot = ACTION_HISTORY_SNAPSHOT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "Could not lock action history snapshot.".to_string())?;
+    if app.get_webview_window("action-history").is_none() {
+        return Err("Action history window was closed during loading.".to_string());
+    }
+    let id = NEXT_ACTION_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
+    let count = records.len();
+    let old = snapshot.replace((id, records));
+    drop(snapshot);
+    drop(old);
+    Ok(ActionHistorySnapshotInfo { id, count })
+}
+
+#[tauri::command]
+fn get_action_history_batch(id: u64, offset: usize) -> Result<Vec<ActionRecord>, String> {
+    let snapshot = ACTION_HISTORY_SNAPSHOT
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map_err(|_| "Could not lock action history snapshot.".to_string())?;
+    let (_, records) = snapshot
+        .as_ref()
+        .filter(|(snapshot_id, _)| *snapshot_id == id)
+        .ok_or_else(|| "Action history snapshot is no longer available.".to_string())?;
+    if offset > records.len() {
+        return Err("Action history batch offset is out of range.".to_string());
+    }
+    let end = records.len().min(offset.saturating_add(ACTION_HISTORY_BATCH_SIZE));
+    Ok(records[offset..end].to_vec())
+}
+
+#[tauri::command]
+async fn release_action_history_snapshot(id: u64) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let old = {
+            let mut snapshot = ACTION_HISTORY_SNAPSHOT
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .map_err(|_| "Could not lock action history snapshot.".to_string())?;
+            if snapshot.as_ref().is_some_and(|(snapshot_id, _)| *snapshot_id == id) {
+                snapshot.take()
+            } else {
+                None
+            }
+        };
+        drop(old);
+        Ok(())
+    })
+    .await
+    .map_err(|error| format!("Could not release action history snapshot: {}", error))?
 }
 
 #[tauri::command]
@@ -4605,6 +4660,15 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
+            if window.label() == "action-history" && matches!(event, tauri::WindowEvent::Destroyed) {
+                match ACTION_HISTORY_SNAPSHOT.get_or_init(|| Mutex::new(None)).lock() {
+                    Ok(mut snapshot) => {
+                        let old = snapshot.take();
+                        tauri::async_runtime::spawn_blocking(move || drop(old));
+                    }
+                    Err(_) => eprintln!("Could not lock action history snapshot on window close."),
+                }
+            }
             if window.label() == "main"
                 && matches!(event, tauri::WindowEvent::CloseRequested { .. })
             {
@@ -4673,7 +4737,9 @@ pub fn run() {
             append_screen_log,
             get_raw_history,
             get_audit_history,
-            get_action_history,
+            begin_action_history_load,
+            get_action_history_batch,
+            release_action_history_snapshot,
             parse_logs_to_action_history,
             read_automation_json,
             write_automation_json,
@@ -4692,6 +4758,66 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn history_test_record(id: &str, timestamp: i64, status: &str) -> ActionRecord {
+        ActionRecord {
+            id: id.to_string(),
+            command_id: id.to_string(),
+            character: None,
+            action_name: "test".to_string(),
+            action_type: "combat.attack".to_string(),
+            command: "attack".to_string(),
+            sent_at_ms: timestamp,
+            busy_started_at_ms: None,
+            busy_ended_at_ms: None,
+            busy_duration_ms: None,
+            post_attack_momentum: None,
+            skill_ranks: None,
+            outcome: ActionOutcome::default(),
+            state_before: ActionStateSnapshot::default(),
+            fatigue_after: None,
+            events: Vec::new(),
+            status: status.to_string(),
+        }
+    }
+
+    #[test]
+    fn action_history_snapshot_ignores_later_appends_and_keeps_latest_record() {
+        let directory = std::env::temp_dir().join(format!(
+            "iridine-history-test-{}-{}",
+            std::process::id(),
+            NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let first = history_test_record("first", 20, "started");
+        let second = history_test_record("second", 10, "completed");
+        write_action_record_to(&directory, &first).unwrap();
+        write_action_record_to(&directory, &second).unwrap();
+        let mut updated = first.clone();
+        updated.status = "completed".to_string();
+        write_action_record_to(&directory, &updated).unwrap();
+        let files = snapshot_action_history_files(&directory).unwrap();
+        updated.status = "later".to_string();
+        write_action_record_to(&directory, &updated).unwrap();
+        let records = read_action_history_files(files).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].id, "second");
+        assert_eq!(records[1].status, "completed");
+        fs::remove_file(directory.join("combat-offensive.jsonl")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn action_history_batches_are_bounded_and_validate_snapshot() {
+        let records: Vec<_> = (0..501).map(|i| history_test_record(&i.to_string(), i, "completed")).collect();
+        *ACTION_HISTORY_SNAPSHOT.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((42, records));
+        assert_eq!(get_action_history_batch(42, 0).unwrap().len(), 500);
+        assert_eq!(get_action_history_batch(42, 500).unwrap().len(), 1);
+        assert_eq!(get_action_history_batch(42, 501).unwrap().len(), 0);
+        assert!(get_action_history_batch(42, 502).is_err());
+        assert!(get_action_history_batch(43, 0).is_err());
+        *ACTION_HISTORY_SNAPSHOT.get().unwrap().lock().unwrap() = None;
+    }
 
     #[test]
     fn detects_login_success_split_across_socket_reads() {

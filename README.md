@@ -184,6 +184,8 @@ combat actions use `combat.unclassified`; unclassified non-combat actions use
 `action.unclassified`.
 
 The Actions window shows 300 records at a time (use **Show more** for the next page); filters and sorting apply to the full history, which is loaded in full (up to the newest 100,000 records).
+History is read on a background thread and transferred to the window in batches.
+Live action updates received during loading are merged into the loaded history.
 
 Action history files are append-only while playing (a record is written when it starts, gets its result, and completes), and the latest line per action wins. At app startup and after a log replay, the files are compacted to one line per action. Unreadable lines (for example a torn last line after a crash) are skipped instead of blocking the load.
 
