@@ -1629,7 +1629,7 @@ function ClientApp() {
     if (inputMode === "command" && trimmed.toLowerCase() === "clear") {
       setLines([]);
       setHistory((currentHistory) => [...currentHistory, trimmed]);
-      setHistoryIndex(null);
+      setHistoryIndex(history.length);
       setCommand("");
       return;
     }
@@ -1642,9 +1642,11 @@ function ClientApp() {
 
     if (inputMode === "command") {
       setHistory((currentHistory) => [...currentHistory, trimmed]);
+      setHistoryIndex(history.length);
+    } else {
+      setHistoryIndex(null);
     }
 
-    setHistoryIndex(null);
     const retainCommand = inputMode !== "password";
     setCommand(retainCommand ? trimmed : "");
     window.requestAnimationFrame(() => {
