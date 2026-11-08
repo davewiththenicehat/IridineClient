@@ -184,6 +184,9 @@ combat actions use `combat.unclassified`; unclassified non-combat actions use
 `action.unclassified`.
 
 The Actions window shows 300 records at a time (use **Show more** for the next page); filters and sorting apply to the full history, which is loaded in full (up to the newest 100,000 records).
+The expanded Filter panel allows multiple numbered filters. Each filter applies to
+the preceding filter's matches and shows its count and percentage of that input;
+when the input is empty, the percentage is 0%. Filters can be removed.
 History is read on a background thread and transferred to the window in batches.
 Live action updates received during loading are merged into the loaded history.
 

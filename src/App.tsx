@@ -2366,6 +2366,33 @@ type ActionHistorySort = "date" | "character" | "actionType";
 type ActionHistoryBooleanFilter = "any" | "true" | "false";
 type ActionHistorySuccessComparison = "" | "greaterThanOrEqual" | "lessThanOrEqual";
 
+type ActionHistoryFilter = {
+  id: number;
+  startDate: string;
+  endDate: string;
+  actionTypeByTab: Record<ActionHistoryTab, string>;
+  hit: ActionHistoryBooleanFilter;
+  successComparison: ActionHistorySuccessComparison;
+  successValue: string;
+  action: string;
+  damage: ActionHistoryBooleanFilter;
+  crit: ActionHistoryBooleanFilter;
+  bleeding: ActionHistoryBooleanFilter;
+  stun: ActionHistoryBooleanFilter;
+  triggeredCo: ActionHistoryBooleanFilter;
+  brokeBone: ActionHistoryBooleanFilter;
+  playerStunned: ActionHistoryBooleanFilter;
+};
+
+function createActionHistoryFilter(id: number): ActionHistoryFilter {
+  return {
+    id, startDate: "", endDate: "",
+    actionTypeByTab: { "combat-offensive": "", "combat-defense": "", noncombat: "" },
+    hit: "any", successComparison: "", successValue: "", action: "", damage: "any",
+    crit: "any", bleeding: "any", stun: "any", triggeredCo: "any", brokeBone: "any", playerStunned: "any",
+  };
+}
+
 function getActionHistoryTab(record: ActionRecord): ActionHistoryTab {
   if (record.actionType === "combat.defense") {
     return "combat-defense";
@@ -2393,25 +2420,8 @@ function ActionHistoryWindow() {
   const [filterBarExpanded, setFilterBarExpanded] = useState(false);
   const [sortBy, setSortBy] = useState<ActionHistorySort>("date");
   const [sortDirection, setSortDirection] = useState<"newest" | "oldest">("newest");
-  const [filterStartDate, setFilterStartDate] = useState("");
-  const [filterEndDate, setFilterEndDate] = useState("");
-  const [filterActionTypeByTab, setFilterActionTypeByTab] = useState<Record<ActionHistoryTab, string>>({
-    "combat-offensive": "",
-    "combat-defense": "",
-    noncombat: "",
-  });
-  const filterActionType = filterActionTypeByTab[activeTab];
-  const [filterHit, setFilterHit] = useState<ActionHistoryBooleanFilter>("any");
-  const [filterSuccessComparison, setFilterSuccessComparison] = useState<ActionHistorySuccessComparison>("");
-  const [filterSuccessValue, setFilterSuccessValue] = useState("");
-  const [filterAction, setFilterAction] = useState("");
-  const [filterDamage, setFilterDamage] = useState<ActionHistoryBooleanFilter>("any");
-  const [filterCrit, setFilterCrit] = useState<ActionHistoryBooleanFilter>("any");
-  const [filterBleeding, setFilterBleeding] = useState<ActionHistoryBooleanFilter>("any");
-  const [filterStun, setFilterStun] = useState<ActionHistoryBooleanFilter>("any");
-  const [filterTriggeredCo, setFilterTriggeredCo] = useState<ActionHistoryBooleanFilter>("any");
-  const [filterBrokeBone, setFilterBrokeBone] = useState<ActionHistoryBooleanFilter>("any");
-  const [filterPlayerStunned, setFilterPlayerStunned] = useState<ActionHistoryBooleanFilter>("any");
+  const [filters, setFilters] = useState<ActionHistoryFilter[]>(() => [createActionHistoryFilter(1)]);
+  const nextFilterId = useRef(2);
   const [loading, setLoading] = useState(true);
   const pendingHistoryUpdatesRef = useRef<Map<string, ActionRecord> | null>(null);
   const historyLoadRef = useRef<Promise<void> | null>(null);
@@ -2419,11 +2429,7 @@ function ActionHistoryWindow() {
   const [shownCount, setShownCount] = useState(ACTION_HISTORY_PAGE_SIZE);
   useEffect(() => {
     setShownCount(ACTION_HISTORY_PAGE_SIZE);
-  }, [
-    activeTab, sortBy, sortDirection, filterStartDate, filterEndDate, filterActionType, filterHit,
-    filterSuccessComparison, filterSuccessValue, filterAction, filterDamage, filterCrit,
-    filterBleeding, filterStun, filterTriggeredCo, filterBrokeBone, filterPlayerStunned,
-  ]);
+  }, [activeTab, sortBy, sortDirection, filters]);
   const tabs: { id: ActionHistoryTab; label: string }[] = [
     { id: "combat-offensive", label: "Combat Offensive" },
     { id: "combat-defense", label: "Combat Defense" },
@@ -2439,32 +2445,43 @@ function ActionHistoryWindow() {
     for (const record of records) counts[getActionHistoryTab(record)]++;
     return counts;
   }, [records]);
-  const visibleRecords = useMemo(() => records.filter((record) => {
-    if (getActionHistoryTab(record) !== activeTab) return false;
-    if (filterStartDate && record.sentAtMs < new Date(`${filterStartDate}T00:00:00`).getTime()) return false;
-    if (filterEndDate && record.sentAtMs > new Date(`${filterEndDate}T23:59:59.999`).getTime()) return false;
-    if (filterActionType && record.actionType !== filterActionType) return false;
-    if (!matchesBooleanFilter(record.outcome.hit, filterHit)) return false;
-    if (filterSuccessComparison && filterSuccessValue !== "") {
-      const success = record.outcome.success;
-      const threshold = Number(filterSuccessValue);
-      if (success === null || !Number.isFinite(threshold)) return false;
-      if (filterSuccessComparison === "greaterThanOrEqual" && success < threshold) return false;
-      if (filterSuccessComparison === "lessThanOrEqual" && success > threshold) return false;
-    }
-    if (filterAction && !record.outcome.action?.toLowerCase().includes(filterAction.trim().toLowerCase())) return false;
-    if (!matchesBooleanFilter(record.outcome.damage.length > 0, filterDamage)) return false;
-    if (!matchesBooleanFilter(record.outcome.crit, filterCrit)
-      || !matchesBooleanFilter(record.outcome.causedStun, filterStun)
-      || !matchesBooleanFilter(record.outcome.brokeBone, filterBrokeBone)) return false;
-    if (activeTab === "combat-defense") {
-      if (!matchesBooleanFilter(record.stunned, filterPlayerStunned)) return false;
-    } else if (!matchesBooleanFilter(record.outcome.causedBleeding ?? null, filterBleeding)
-      || !matchesBooleanFilter(record.outcome.triggeredCo ?? null, filterTriggeredCo)) {
-      return false;
-    }
-    return true;
-  }).sort((a, b) => {
+  const filterResults = useMemo(() => {
+    let remaining = records.filter((record) => getActionHistoryTab(record) === activeTab);
+    const stages = filters.map((filter) => {
+      const inputCount = remaining.length;
+      const start = filter.startDate ? new Date(`${filter.startDate}T00:00:00`).getTime() : null;
+      const end = filter.endDate ? new Date(`${filter.endDate}T23:59:59.999`).getTime() : null;
+      const actionText = filter.action.trim().toLowerCase();
+      const threshold = Number(filter.successValue);
+      remaining = remaining.filter((record) => {
+        if (start !== null && record.sentAtMs < start) return false;
+        if (end !== null && record.sentAtMs > end) return false;
+        if (filter.actionTypeByTab[activeTab] && record.actionType !== filter.actionTypeByTab[activeTab]) return false;
+        if (!matchesBooleanFilter(record.outcome.hit, filter.hit)) return false;
+        if (filter.successComparison && filter.successValue !== "") {
+          const success = record.outcome.success;
+          if (success === null || !Number.isFinite(threshold)) return false;
+          if (filter.successComparison === "greaterThanOrEqual" && success < threshold) return false;
+          if (filter.successComparison === "lessThanOrEqual" && success > threshold) return false;
+        }
+        if (filter.action && !record.outcome.action?.toLowerCase().includes(actionText)) return false;
+        if (!matchesBooleanFilter(record.outcome.damage.length > 0, filter.damage)) return false;
+        if (!matchesBooleanFilter(record.outcome.crit, filter.crit)
+          || !matchesBooleanFilter(record.outcome.causedStun, filter.stun)
+          || !matchesBooleanFilter(record.outcome.brokeBone, filter.brokeBone)) return false;
+        if (activeTab === "combat-defense") {
+          if (!matchesBooleanFilter(record.stunned, filter.playerStunned)) return false;
+        } else if (!matchesBooleanFilter(record.outcome.causedBleeding ?? null, filter.bleeding)
+          || !matchesBooleanFilter(record.outcome.triggeredCo ?? null, filter.triggeredCo)) {
+          return false;
+        }
+        return true;
+      });
+      return { inputCount, matchedCount: remaining.length };
+    });
+    return { stages, records: remaining };
+  }, [records, activeTab, filters]);
+  const visibleRecords = useMemo(() => [...filterResults.records].sort((a, b) => {
     const direction = sortDirection === "newest" ? -1 : 1;
     if (sortBy === "character") {
       const characterOrder = (a.character ?? "").localeCompare(b.character ?? "");
@@ -2475,11 +2492,11 @@ function ActionHistoryWindow() {
     }
     return (a.sentAtMs - b.sentAtMs) * direction;
   }), [
-    records, activeTab, filterStartDate, filterEndDate, filterActionType, filterHit,
-    filterSuccessComparison, filterSuccessValue, filterAction, filterDamage, filterCrit,
-    filterStun, filterBrokeBone, filterPlayerStunned, filterBleeding, filterTriggeredCo,
-    sortBy, sortDirection,
+    filterResults, sortBy, sortDirection,
   ]);
+  function updateFilter(id: number, update: Partial<ActionHistoryFilter>) {
+    setFilters((current) => current.map((filter) => filter.id === id ? { ...filter, ...update } : filter));
+  }
   const booleanFilterOptions: { value: ActionHistoryBooleanFilter; label: string }[] = [
     { value: "any", label: "Any" },
     { value: "true", label: "Yes" },
@@ -2657,69 +2674,83 @@ function ActionHistoryWindow() {
           </button>
         </div>
         {filterBarExpanded && (
-          <div className="action-history-controls">
-            <label className="action-history-control">
-              <span>From</span>
-              <input type="date" value={filterStartDate} onChange={(event) => setFilterStartDate(event.target.value)} />
-            </label>
-            <label className="action-history-control">
-              <span>To</span>
-              <input type="date" value={filterEndDate} onChange={(event) => setFilterEndDate(event.target.value)} />
-            </label>
-            <label className="action-history-control">
-              <span>Action type</span>
-              <select
-                value={filterActionType}
-                onChange={(event) => setFilterActionTypeByTab((current) => ({
-                  ...current,
-                  [activeTab]: event.target.value,
-                }))}
-              >
-                <option value="">Any</option>
-                {actionTypes.map((actionType) => <option key={actionType} value={actionType}>{actionType}</option>)}
-              </select>
-            </label>
-            {booleanFilterSelect("Hit", filterHit, setFilterHit)}
-            <label className="action-history-control">
-              <span>Success</span>
-              <select
-                value={filterSuccessComparison}
-                onChange={(event) => setFilterSuccessComparison(event.target.value as ActionHistorySuccessComparison)}
-              >
-                <option value="">Any</option>
-                <option value="greaterThanOrEqual">Greater than or equal to</option>
-                <option value="lessThanOrEqual">Less than or equal to</option>
-              </select>
-            </label>
-            {filterSuccessComparison && (
-              <label className="action-history-control">
-                <span>Success value</span>
-                <input
-                  type="number"
-                  min="1"
-                  max="100"
-                  value={filterSuccessValue}
-                  onChange={(event) => setFilterSuccessValue(event.target.value)}
-                  aria-label="Success value"
-                />
-              </label>
-            )}
-            <label className="action-history-control action-history-action-filter">
-              <span>Action text</span>
-              <input type="search" value={filterAction} onChange={(event) => setFilterAction(event.target.value)} placeholder="Contains..." />
-            </label>
-            {booleanFilterSelect("Damage", filterDamage, setFilterDamage)}
-            {booleanFilterSelect("Crit", filterCrit, setFilterCrit)}
-            {activeTab === "combat-defense"
-              ? booleanFilterSelect("Player stunned", filterPlayerStunned, setFilterPlayerStunned)
-              : booleanFilterSelect("Caused bleeding", filterBleeding, setFilterBleeding)}
-            {booleanFilterSelect("Caused stun", filterStun, setFilterStun)}
-            {activeTab !== "combat-defense" && booleanFilterSelect("Triggered CO", filterTriggeredCo, setFilterTriggeredCo)}
-            {booleanFilterSelect("Broke bone", filterBrokeBone, setFilterBrokeBone)}
-            <div className="action-history-control">
-              <span>Matching actions</span>
-              <strong>{visibleRecords.length} of {tabCounts[activeTab]}</strong>
-            </div>
+          <div className="action-history-filter-list">
+            {filters.map((filter, index) => {
+              const result = filterResults.stages[index];
+              const percent = result.inputCount === 0 ? 0 : (result.matchedCount / result.inputCount) * 100;
+              return <section className="action-history-filter-stage" key={filter.id} aria-label={`Filter ${index + 1}`}>
+                <div className="action-history-toolbar-heading">
+                  <strong>Filter {index + 1}</strong>
+                  {filters.length > 1 && <button type="button" onClick={() => setFilters((current) => current.filter((item) => item.id !== filter.id))}
+                    aria-label={`Remove filter ${index + 1}`}>Remove</button>}
+                </div>
+                <div className="action-history-controls">
+                  <label className="action-history-control">
+                    <span>From</span>
+                    <input type="date" value={filter.startDate} onChange={(event) => updateFilter(filter.id, { startDate: event.target.value })} />
+                  </label>
+                  <label className="action-history-control">
+                    <span>To</span>
+                    <input type="date" value={filter.endDate} onChange={(event) => updateFilter(filter.id, { endDate: event.target.value })} />
+                  </label>
+                  <label className="action-history-control">
+                    <span>Action type</span>
+                    <select
+                      value={filter.actionTypeByTab[activeTab]}
+                      onChange={(event) => updateFilter(filter.id, { actionTypeByTab: { ...filter.actionTypeByTab, [activeTab]: event.target.value } })}
+                    >
+                      <option value="">Any</option>
+                      {actionTypes.map((actionType) => <option key={actionType} value={actionType}>{actionType}</option>)}
+                    </select>
+                  </label>
+                  {booleanFilterSelect("Hit", filter.hit, (hit) => updateFilter(filter.id, { hit }))}
+                  <label className="action-history-control">
+                    <span>Success</span>
+                    <select
+                      value={filter.successComparison}
+                      onChange={(event) => updateFilter(filter.id, { successComparison: event.target.value as ActionHistorySuccessComparison })}
+                    >
+                      <option value="">Any</option>
+                      <option value="greaterThanOrEqual">Greater than or equal to</option>
+                      <option value="lessThanOrEqual">Less than or equal to</option>
+                    </select>
+                  </label>
+                  {filter.successComparison && (
+                    <label className="action-history-control">
+                      <span>Success value</span>
+                      <input
+                        type="number"
+                        min="1"
+                        max="100"
+                        value={filter.successValue}
+                        onChange={(event) => updateFilter(filter.id, { successValue: event.target.value })}
+                        aria-label="Success value"
+                      />
+                    </label>
+                  )}
+                  <label className="action-history-control action-history-action-filter">
+                    <span>Action text</span>
+                    <input type="search" value={filter.action} onChange={(event) => updateFilter(filter.id, { action: event.target.value })} placeholder="Contains..." />
+                  </label>
+                  {booleanFilterSelect("Damage", filter.damage, (damage) => updateFilter(filter.id, { damage }))}
+                  {booleanFilterSelect("Crit", filter.crit, (crit) => updateFilter(filter.id, { crit }))}
+                  {activeTab === "combat-defense"
+                    ? booleanFilterSelect("Player stunned", filter.playerStunned, (playerStunned) => updateFilter(filter.id, { playerStunned }))
+                    : booleanFilterSelect("Caused bleeding", filter.bleeding, (bleeding) => updateFilter(filter.id, { bleeding }))}
+                  {booleanFilterSelect("Caused stun", filter.stun, (stun) => updateFilter(filter.id, { stun }))}
+                  {activeTab !== "combat-defense" && booleanFilterSelect("Triggered CO", filter.triggeredCo, (triggeredCo) => updateFilter(filter.id, { triggeredCo }))}
+                  {booleanFilterSelect("Broke bone", filter.brokeBone, (brokeBone) => updateFilter(filter.id, { brokeBone }))}
+                  <div className="action-history-control">
+                    <span>Matching actions</span>
+                    <strong>{result.matchedCount} of {result.inputCount} {Number(percent.toFixed(2))}%</strong>
+                  </div>
+                </div>
+              </section>;
+            })}
+            <button type="button" className="action-history-add-filter" onClick={() => {
+              const id = nextFilterId.current++;
+              setFilters((current) => [...current, createActionHistoryFilter(id)]);
+            }}>Add filter</button>
           </div>
         )}
       </section>

@@ -1209,6 +1209,32 @@ min-height: 0; }
   padding: 8px 0 2px;
 }
 
+.action-history-filter-list {
+  max-height: 45vh;
+  overflow-y: auto;
+}
+
+.action-history-filter-stage {
+  border-top: 1px solid #30383b;
+  padding: 8px 0;
+}
+
+.action-history-add-filter {
+  border: 1px solid #3b4445;
+  border-radius: 3px;
+  background: #202526;
+  color: #a9b8b6;
+  padding: 4px 8px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 11px;
+}
+
+.action-history-add-filter:hover {
+  background: #303b3d;
+  color: #e8efed;
+}
+
 .action-history-control {
   display: flex;
   flex-direction: column;
