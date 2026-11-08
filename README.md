@@ -271,7 +271,12 @@ command or arrives as an unsolicited status change; it does not require the
 client to have sent a command immediately beforehand.
 
 Action History opens in its own resizable window and updates as new action
-records arrive. Errors remain in a separate in-client display; refreshing it
+records arrive. Use the character dropdown beside **Filters** to view one
+character's actions. It initially selects the current character when that
+character has recorded actions. Records without an identified character appear under
+**Unknown character**. Tab counts and the first filter's percentage use only
+the selected character's actions in that tab. Later filters use the preceding
+filter's matching actions as their denominator. Errors remain in a separate in-client display; refreshing it
 loads only error entries.
 Internal `SKOOT 8` and `SKOOT 9` status lines are hidden from the main output
 while their values remain available to the status strip and parser.

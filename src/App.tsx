@@ -2421,20 +2421,41 @@ function ActionHistoryWindow() {
   const [sortBy, setSortBy] = useState<ActionHistorySort>("date");
   const [sortDirection, setSortDirection] = useState<"newest" | "oldest">("newest");
   const [filters, setFilters] = useState<ActionHistoryFilter[]>(() => [createActionHistoryFilter(1)]);
+  const [selectedCharacter, setSelectedCharacter] = useState<string | null>(null);
+  const [activeCharacter, setActiveCharacter] = useState<string | null>(null);
+  const [characterError, setCharacterError] = useState<string | null>(null);
   const nextFilterId = useRef(2);
   const [loading, setLoading] = useState(true);
   const pendingHistoryUpdatesRef = useRef<Map<string, ActionRecord> | null>(null);
   const historyLoadRef = useRef<Promise<void> | null>(null);
   const mountedRef = useRef(false);
   const [shownCount, setShownCount] = useState(ACTION_HISTORY_PAGE_SIZE);
-  useEffect(() => {
-    setShownCount(ACTION_HISTORY_PAGE_SIZE);
-  }, [activeTab, sortBy, sortDirection, filters]);
   const tabs: { id: ActionHistoryTab; label: string }[] = [
     { id: "combat-offensive", label: "Combat Offensive" },
     { id: "combat-defense", label: "Combat Defense" },
     { id: "noncombat", label: "Non-combat" },
   ];
+  const characters = useMemo(() => [...new Set(records.map((record) => record.character || ""))]
+    .sort((a, b) => a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)), [records]);
+  const character = selectedCharacter !== null && characters.includes(selectedCharacter)
+    ? selectedCharacter
+    : activeCharacter !== null && characters.includes(activeCharacter)
+      ? activeCharacter : characters[0] ?? null;
+  useEffect(() => {
+    let active = true;
+    void invoke<ParserSnapshot>("get_parser_snapshot").then((snapshot) => {
+      if (active) setActiveCharacter(snapshot.active_character);
+    }).catch((reason) => {
+      if (active) setCharacterError(`Could not determine the current character: ${String(reason)}`);
+    });
+    return () => { active = false; };
+  }, []);
+  useEffect(() => {
+    setShownCount(ACTION_HISTORY_PAGE_SIZE);
+  }, [activeTab, sortBy, sortDirection, filters, character]);
+  const characterRecords = useMemo(() => character === null ? [] : records.filter(
+    (record) => (record.character || "") === character,
+  ), [records, character]);
   const actionTypes = useMemo(() => [...new Set(
     records
       .filter((record) => getActionHistoryTab(record) === activeTab)
@@ -2442,11 +2463,11 @@ function ActionHistoryWindow() {
   )].sort((a, b) => a.localeCompare(b)), [records, activeTab]);
   const tabCounts = useMemo(() => {
     const counts: Record<ActionHistoryTab, number> = { "combat-offensive": 0, "combat-defense": 0, noncombat: 0 };
-    for (const record of records) counts[getActionHistoryTab(record)]++;
+    for (const record of characterRecords) counts[getActionHistoryTab(record)]++;
     return counts;
-  }, [records]);
+  }, [characterRecords]);
   const filterResults = useMemo(() => {
-    let remaining = records.filter((record) => getActionHistoryTab(record) === activeTab);
+    let remaining = characterRecords.filter((record) => getActionHistoryTab(record) === activeTab);
     const stages = filters.map((filter) => {
       const inputCount = remaining.length;
       const start = filter.startDate ? new Date(`${filter.startDate}T00:00:00`).getTime() : null;
@@ -2480,7 +2501,7 @@ function ActionHistoryWindow() {
       return { inputCount, matchedCount: remaining.length };
     });
     return { stages, records: remaining };
-  }, [records, activeTab, filters]);
+  }, [characterRecords, activeTab, filters]);
   const visibleRecords = useMemo(() => [...filterResults.records].sort((a, b) => {
     const direction = sortDirection === "newest" ? -1 : 1;
     if (sortBy === "character") {
@@ -2619,7 +2640,7 @@ function ActionHistoryWindow() {
   return (
     <main className="raw-window-page">
       <header className="raw-window-header">
-        <span>Action History ({records.length}){loading ? " – Loading action history, please wait…" : ""}</span>
+        <span>Action History ({characterRecords.length}){loading ? " – Loading action history, please wait…" : ""}</span>
         <div className="raw-window-actions">
           <button type="button" disabled={loading} onClick={() => void refreshHistory()}>Refresh</button>
         </div>
@@ -2667,7 +2688,16 @@ function ActionHistoryWindow() {
       </section>
       <section className="action-history-toolbar" aria-label="Action history filters">
         <div className="action-history-toolbar-heading">
-          <strong>Filter</strong>
+          <div className="action-history-filter-heading">
+            <strong>Filters</strong>
+            <label className="action-history-control action-history-character-select">
+              <span>Character</span>
+              <select value={character ?? ""} onChange={(event) => setSelectedCharacter(event.target.value)} disabled={characters.length === 0}>
+                {characters.length === 0 && <option value="">No characters</option>}
+                {characters.map((name) => <option key={name} value={name}>{name || "Unknown character"}</option>)}
+              </select>
+            </label>
+          </div>
           <span>{visibleRecords.length} actions shown</span>
           <button type="button" onClick={() => setFilterBarExpanded((expanded) => !expanded)}>
             {filterBarExpanded ? "Collapse" : "Expand"}
@@ -2754,6 +2784,7 @@ function ActionHistoryWindow() {
           </div>
         )}
       </section>
+      {characterError && <div className="audit-error">{characterError}</div>}
       {error && <div className="audit-error">{error}</div>}
       <div className="audit-content">
         {visibleRecords.length === 0 && <div className="audit-empty">No matching {tabs.find((tab) => tab.id === activeTab)?.label ?? activeTab} action records.</div>}
