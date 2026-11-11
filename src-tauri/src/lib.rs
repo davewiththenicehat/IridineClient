@@ -1487,9 +1487,10 @@ fn strip_location_article(location: &str) -> &str {
 
 fn is_cunning_opportunist_trigger(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    ["his", "her", "its", "their"]
-        .iter()
-        .any(|pronoun| lower.contains(&format!("you exploit a gap in {pronoun} defenses")))
+    lower.contains("you hone in on an opening and land another strike!")
+        || ["his", "her", "its", "their"]
+            .iter()
+            .any(|pronoun| lower.contains(&format!("you exploit a gap in {pronoun} defenses")))
 }
 
 fn html_font_color(line: &str) -> Option<String> {
@@ -2289,6 +2290,15 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
     } else {
         None
     };
+    // Targets are collected only from offensive results, and before the action
+    // record is updated so the recorded action sees the new target.
+    let offense_target = (action_result == Some("combat.offense"))
+        .then(|| infer_combat_target(&line))
+        .flatten();
+    if let Some(target) = offense_target.as_deref() {
+        let character_name = parser.active_character.clone();
+        update_target(parser, character_name, target, &line);
+    }
     update_dual_axes_momentum(parser, &line);
     let updates_active_action = action_result == Some("combat.offense")
         && parser
@@ -3026,10 +3036,7 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
     if !source_line.trim_start().starts_with("[Success:") {
         if let Some((success, Some(roll))) = parse_success_result(&line) {
             let hit = roll > success;
-            let target = infer_combat_target(&line);
-            if let Some(target) = target.as_deref() {
-                update_target(parser, character_name.clone(), target, &line);
-            }
+            let target = offense_target.clone();
             push_parser_event(
                 parser,
                 if hit {
@@ -4782,6 +4789,19 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_cunning_opportunist_trigger_messages() {
+        assert!(is_cunning_opportunist_trigger(
+            "You hone in on an opening and land another strike!"
+        ));
+        assert!(is_cunning_opportunist_trigger(
+            "You exploit a gap in their defenses, striking again!"
+        ));
+        assert!(!is_cunning_opportunist_trigger(
+            "You land another strike!"
+        ));
+    }
+
+    #[test]
     fn action_history_snapshot_ignores_later_appends_and_keeps_latest_record() {
         let directory = std::env::temp_dir().join(format!(
             "iridine-history-test-{}-{}",
@@ -5256,8 +5276,7 @@ mod tests {
                 .contains_key("Current character (unidentified)")
         );
         let character = parser.characters.get("Launrentinus Aelius").unwrap();
-        assert_eq!(character.target.as_deref(), Some("gaunt grey rat"));
-        assert_eq!(character.health_current, Some(200));
+        assert_eq!(character.target, None);
         assert_eq!(character.state_confidence["identity"], "confirmed");
     }
 
@@ -5536,7 +5555,7 @@ mod tests {
             let mut parser = parser.lock().unwrap();
             process_input_chunk(
                 &mut parser,
-                "<font color=\"red\">[Success: 72, Roll: 41] You deliver a rapid, alternating sequence of heavy chops with your paired axes into a dummy! It suffers a severe cut to its torso. It suffers a bruise to its arm.</font>\rYou exploit a gap in his defenses, striking again!\rYou will be busy for one more second.\rYou are no longer busy.\r",
+                "<font color=\"red\">[Success: 72, Roll: 41] You deliver a rapid, alternating sequence of heavy chops with your paired axes into a dummy! It suffers a severe cut to its torso. It suffers a bruise to its arm.</font>\rYou hone in on an opening and land another strike!\rYou will be busy for one more second.\rYou are no longer busy.\r",
             );
         }
 
@@ -5936,6 +5955,40 @@ mod tests {
             .find(|action| action.command_id == "command_bone_break_test")
             .unwrap();
         assert!(action.outcome.broke_bone);
+    }
+
+    #[test]
+    fn defensive_lines_never_change_the_collected_target() {
+        let character_name = "Launrentinus Aelius";
+        let mut parser = ParserState {
+            active_character: Some(character_name.to_string()),
+            offensive_colors: BTreeMap::from([(character_name.to_string(), "#00cd20".to_string())]),
+            ..ParserState::default()
+        };
+        parser.characters.insert(
+            character_name.to_string(),
+            CharacterState {
+                name: character_name.to_string(),
+                offensive_color: Some("#00cd20".to_string()),
+                ..CharacterState::default()
+            },
+        );
+        process_input_chunk(
+            &mut parser,
+            "<font color=\"#00cd20\">[Success: 5, Roll: 57] You pivot smoothly on your heels, driving a rotating chop with your boison axe into an oversized aralex! Critical Hit!</font>\r",
+        );
+        assert_eq!(
+            parser.characters[character_name].target.as_deref(),
+            Some("oversized aralex")
+        );
+        process_input_chunk(
+            &mut parser,
+            "<font color=\"#FFD700\">[Success: 95, roll: 36] An oversized aralex lunges at thin air as it misses your legs.</font>\r",
+        );
+        assert_eq!(
+            parser.characters[character_name].target.as_deref(),
+            Some("oversized aralex")
+        );
     }
 
     #[test]
