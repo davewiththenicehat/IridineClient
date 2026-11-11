@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "action-history",
-  "description": "Event subscriptions for the action history window",
-  "windows": ["action-history"],
+  "description": "Event subscriptions for action history and skill statistics windows",
+  "windows": ["action-history", "skill-statistics"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten"

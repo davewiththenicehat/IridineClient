@@ -413,7 +413,8 @@ static LOGGING_SETTINGS: OnceLock<Mutex<LoggingSettings>> = OnceLock::new();
 static CHATGPT_BRIDGE: OnceLock<Mutex<Option<Child>>> = OnceLock::new();
 static AUDIT_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static ACTION_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-static ACTION_HISTORY_SNAPSHOT: OnceLock<Mutex<Option<(u64, Vec<ActionRecord>)>>> = OnceLock::new();
+static ACTION_HISTORY_SNAPSHOT: OnceLock<Mutex<BTreeMap<String, (u64, Vec<ActionRecord>)>>> =
+    OnceLock::new();
 static NEXT_ACTION_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_COMMAND_ID: AtomicU64 = AtomicU64::new(1);
@@ -1034,6 +1035,16 @@ fn read_action_history_files(
     if records.len() > MAX_ACTION_HISTORY_RECORDS {
         records.drain(..records.len() - MAX_ACTION_HISTORY_RECORDS);
     }
+    for record in &mut records {
+        if record.action_type == "dual_axes.wolfs_gyre"
+            && record.outcome.hit == Some(true)
+            && record.outcome.action.as_deref().is_some_and(|action| {
+                is_wolfs_gyre_miss(&action.to_lowercase())
+            })
+        {
+            record.outcome.hit = Some(false);
+        }
+    }
     Ok(records)
 }
 
@@ -1049,21 +1060,25 @@ struct ActionHistorySnapshotInfo {
 }
 
 #[tauri::command]
-async fn begin_action_history_load(app: AppHandle) -> Result<ActionHistorySnapshotInfo, String> {
+async fn begin_action_history_load(
+    app: AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<ActionHistorySnapshotInfo, String> {
+    let label = window.label().to_string();
     let directory = app_data_directory(&app)?;
     let records = tauri::async_runtime::spawn_blocking(move || read_action_history(&directory))
         .await
         .map_err(|error| format!("Action history loading failed: {}", error))??;
     let mut snapshot = ACTION_HISTORY_SNAPSHOT
-        .get_or_init(|| Mutex::new(None))
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
         .map_err(|_| "Could not lock action history snapshot.".to_string())?;
-    if app.get_webview_window("action-history").is_none() {
-        return Err("Action history window was closed during loading.".to_string());
+    if app.get_webview_window(&label).is_none() {
+        return Err("Window was closed during action history loading.".to_string());
     }
     let id = NEXT_ACTION_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
     let count = records.len();
-    let old = snapshot.replace((id, records));
+    let old = snapshot.insert(label, (id, records));
     drop(snapshot);
     drop(old);
     Ok(ActionHistorySnapshotInfo { id, count })
@@ -1072,12 +1087,12 @@ async fn begin_action_history_load(app: AppHandle) -> Result<ActionHistorySnapsh
 #[tauri::command]
 fn get_action_history_batch(id: u64, offset: usize) -> Result<Vec<ActionRecord>, String> {
     let snapshot = ACTION_HISTORY_SNAPSHOT
-        .get_or_init(|| Mutex::new(None))
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
         .lock()
         .map_err(|_| "Could not lock action history snapshot.".to_string())?;
     let (_, records) = snapshot
-        .as_ref()
-        .filter(|(snapshot_id, _)| *snapshot_id == id)
+        .values()
+        .find(|(snapshot_id, _)| *snapshot_id == id)
         .ok_or_else(|| "Action history snapshot is no longer available.".to_string())?;
     if offset > records.len() {
         return Err("Action history batch offset is out of range.".to_string());
@@ -1091,14 +1106,13 @@ async fn release_action_history_snapshot(id: u64) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let old = {
             let mut snapshot = ACTION_HISTORY_SNAPSHOT
-                .get_or_init(|| Mutex::new(None))
+                .get_or_init(|| Mutex::new(BTreeMap::new()))
                 .lock()
                 .map_err(|_| "Could not lock action history snapshot.".to_string())?;
-            if snapshot.as_ref().is_some_and(|(snapshot_id, _)| *snapshot_id == id) {
-                snapshot.take()
-            } else {
-                None
-            }
+            let label = snapshot
+                .iter()
+                .find_map(|(label, (snapshot_id, _))| (*snapshot_id == id).then(|| label.clone()));
+            label.and_then(|label| snapshot.remove(&label))
         };
         drop(old);
         Ok(())
@@ -1146,6 +1160,11 @@ fn action_state_snapshot(parser: &ParserState) -> ActionStateSnapshot {
             wielded_items: character.wielded_items.clone(),
         })
         .unwrap_or_default()
+}
+
+fn is_wolfs_gyre_miss(lower: &str) -> bool {
+    lower.contains("you pivot through a rotational chop at ")
+        && lower.contains("but fail to connect")
 }
 
 fn classify_action_output(line: &str) -> Option<(&'static str, &'static str)> {
@@ -1198,9 +1217,7 @@ fn classify_action_output(line: &str) -> Option<(&'static str, &'static str)> {
         && lower.contains(", but miss")
     {
         Some(("Dual Axes Sweeping Cleave", "dual_axes.sweeping_cleave"))
-    } else if lower.contains("you pivot through a rotational chop at ")
-        && lower.contains("but fail to connect")
-    {
+    } else if is_wolfs_gyre_miss(&lower) {
         Some(("Dual Axes Wolf's Gyre", "dual_axes.wolfs_gyre"))
     } else if lower.contains("you pivot through a complete rotation, chopping into") {
         Some(("Dual Axes Wolf's Gyre", "dual_axes.wolfs_gyre"))
@@ -1579,7 +1596,8 @@ fn update_action_outcome(
                     .iter()
                     .any(|phrase| lower.contains(phrase))
                 } else {
-                    !(lower.contains(" but miss") || lower.contains(" but misses"))
+                    !(lower.contains(" but miss")
+                        || is_wolfs_gyre_miss(&lower))
                 });
             }
         }
@@ -4660,10 +4678,13 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
-            if window.label() == "action-history" && matches!(event, tauri::WindowEvent::Destroyed) {
-                match ACTION_HISTORY_SNAPSHOT.get_or_init(|| Mutex::new(None)).lock() {
+            if matches!(event, tauri::WindowEvent::Destroyed) {
+                match ACTION_HISTORY_SNAPSHOT
+                    .get_or_init(|| Mutex::new(BTreeMap::new()))
+                    .lock()
+                {
                     Ok(mut snapshot) => {
-                        let old = snapshot.take();
+                        let old = snapshot.remove(window.label());
                         tauri::async_runtime::spawn_blocking(move || drop(old));
                     }
                     Err(_) => eprintln!("Could not lock action history snapshot on window close."),
@@ -4808,15 +4829,84 @@ mod tests {
     }
 
     #[test]
+    fn wolfs_gyre_miss_is_recorded_as_a_miss() {
+        let miss = "[Success: 5, Roll: 5] You pivot through a rotational chop at a soldier with your axes, but fail to connect. A soldier avoids your attack.";
+        let hit = "[Success: 5, Roll: 94] You pivot through a complete rotation, chopping into a soldier with your axe before bringing your other axe around!";
+        let mut action = history_test_record("gyre", 0, "completed");
+        action.action_type = "dual_axes.wolfs_gyre".to_string();
+        update_action_outcome(&mut action, miss, true, None);
+        assert_eq!(action.outcome.success, Some(5));
+        assert_eq!(action.outcome.hit, Some(false));
+        update_action_outcome(&mut action, hit, true, None);
+        assert_eq!(action.outcome.hit, Some(true));
+        update_action_outcome(&mut action, "A follow-up strike fails to connect.", false, None);
+        assert_eq!(action.outcome.hit, Some(true));
+
+        let character = "Test character";
+        let parser = Arc::new(Mutex::new(ParserState {
+            active_character: Some(character.to_string()),
+            offensive_colors: BTreeMap::from([(character.to_string(), "#00cd20".to_string())]),
+            ..ParserState::default()
+        }));
+        begin_action_command(&parser, "gyre-command", "attack").unwrap();
+        process_input_chunk(&mut parser.lock().unwrap(), &format!("<font color=\"#00CD20\">{miss}</font>\r"));
+        let parser = parser.lock().unwrap();
+        let recorded = parser.action_updates.last().unwrap();
+        assert_eq!(recorded.action_type, "dual_axes.wolfs_gyre");
+        assert_eq!(recorded.outcome.hit, Some(false));
+    }
+
+    #[test]
+    fn action_history_corrects_saved_wolfs_gyre_misses() {
+        let directory = std::env::temp_dir().join(format!(
+            "iridine-gyre-history-test-{}-{}",
+            std::process::id(),
+            NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&directory).unwrap();
+        let mut miss = history_test_record("miss", 1, "completed");
+        miss.action_type = "dual_axes.wolfs_gyre".to_string();
+        miss.outcome.hit = Some(true);
+        miss.outcome.action = Some("[Success: 5, Roll: 5] You pivot through a rotational chop at a soldier, but fail to connect.".to_string());
+        let mut hit = miss.clone();
+        hit.id = "hit".to_string();
+        hit.sent_at_ms = 2;
+        hit.outcome.action = Some("[Success: 5, Roll: 94] You pivot through a complete rotation, chopping into a soldier!".to_string());
+        let mut other = miss.clone();
+        other.id = "other".to_string();
+        other.sent_at_ms = 3;
+        other.action_type = "dual_axes.harrowing".to_string();
+        write_action_record_to(&directory, &miss).unwrap();
+        write_action_record_to(&directory, &hit).unwrap();
+        write_action_record_to(&directory, &other).unwrap();
+        let records = read_action_history(&directory).unwrap();
+        assert_eq!(records.iter().map(|record| record.outcome.hit).collect::<Vec<_>>(),
+            vec![Some(false), Some(true), Some(true)]);
+        fs::remove_file(directory.join("combat-offensive.jsonl")).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
     fn action_history_batches_are_bounded_and_validate_snapshot() {
         let records: Vec<_> = (0..501).map(|i| history_test_record(&i.to_string(), i, "completed")).collect();
-        *ACTION_HISTORY_SNAPSHOT.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((42, records));
+        ACTION_HISTORY_SNAPSHOT
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock().unwrap()
+            .insert("test-action-history".to_string(), (42, records));
+        ACTION_HISTORY_SNAPSHOT.get().unwrap().lock().unwrap().insert(
+            "test-skill-statistics".to_string(),
+            (43, vec![history_test_record("other", 0, "completed")]),
+        );
         assert_eq!(get_action_history_batch(42, 0).unwrap().len(), 500);
         assert_eq!(get_action_history_batch(42, 500).unwrap().len(), 1);
         assert_eq!(get_action_history_batch(42, 501).unwrap().len(), 0);
         assert!(get_action_history_batch(42, 502).is_err());
-        assert!(get_action_history_batch(43, 0).is_err());
-        *ACTION_HISTORY_SNAPSHOT.get().unwrap().lock().unwrap() = None;
+        assert_eq!(get_action_history_batch(43, 0).unwrap()[0].id, "other");
+        assert!(get_action_history_batch(44, 0).is_err());
+        tauri::async_runtime::block_on(release_action_history_snapshot(42)).unwrap();
+        assert!(get_action_history_batch(42, 0).is_err());
+        assert_eq!(get_action_history_batch(43, 0).unwrap()[0].id, "other");
+        ACTION_HISTORY_SNAPSHOT.get().unwrap().lock().unwrap().remove("test-skill-statistics");
     }
 
     #[test]

@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { MiniMapTerrainDefs, MiniMapTerrainOverlay, assignRoomTerrain, parseQuickDescription, type QuickDescription } from "./minimapTerrain";
+import { calculateSkillStatistics, skillSets, type SkillStatistic, type SuccessComparison } from "./skillStatistics";
 import "./App.css";
 
 type ReplayProgress = {
@@ -1938,6 +1939,9 @@ function ClientApp() {
                   <button type="button" className="dropdown-action" onClick={() => { openActionHistoryWindow(); setOpenMenu(null); }}>
                     Action History
                   </button>
+                  <button type="button" className="dropdown-action" onClick={() => { openSkillStatisticsWindow(); setOpenMenu(null); }}>
+                    Skill Statistics
+                  </button>
                   <button type="button" className="dropdown-action" onClick={() => { void openErrorHistory(); setOpenMenu(null); }}>
                     Errors
                   </button>
@@ -2350,6 +2354,30 @@ function openActionHistoryWindow() {
   }).catch((error) => console.error("Could not open action history window", error));
 }
 
+function openSkillStatisticsWindow() {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    window.open("?window=skill-statistics", "iridine-skill-statistics", "width=1050,height=750,resizable=yes");
+    return;
+  }
+  void WebviewWindow.getByLabel("skill-statistics").then((existing) => {
+    if (existing) {
+      void existing.show();
+      void existing.setFocus();
+      return;
+    }
+    const skillWindow = new WebviewWindow("skill-statistics", {
+      title: "Iridine Skill Statistics",
+      url: "/index.html?window=skill-statistics",
+      width: 1050,
+      height: 750,
+      minWidth: 640,
+      minHeight: 420,
+      resizable: true,
+    });
+    skillWindow.once("tauri://error", (event) => console.error("Skill statistics window error", event));
+  }).catch((error) => console.error("Could not open skill statistics window", error));
+}
+
 // Memory cap for the Actions window; the list renders in pages so the cap can be large.
 const MAX_ACTION_HISTORY_RECORDS = 100000;
 const ACTION_HISTORY_PAGE_SIZE = 300;
@@ -2359,6 +2387,117 @@ function mergeActionRecords(existing: ActionRecord[], incoming: ActionRecord[]) 
   const records = new Map(existing.map((record) => [record.id, record]));
   for (const record of incoming) records.set(record.id, record);
   return [...records.values()].sort((a, b) => a.sentAtMs - b.sentAtMs).slice(-MAX_ACTION_HISTORY_RECORDS);
+}
+
+function useActionHistory() {
+  const [records, setRecords] = useState<ActionRecord[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const pendingHistoryUpdatesRef = useRef<Map<string, ActionRecord> | null>(null);
+  const historyLoadRef = useRef<Promise<void> | null>(null);
+  const mountedRef = useRef(false);
+
+  async function refreshHistory() {
+    while (historyLoadRef.current) {
+      await historyLoadRef.current;
+      if (!mountedRef.current) return;
+    }
+    const load = loadHistory();
+    historyLoadRef.current = load;
+    try {
+      await load;
+    } finally {
+      if (historyLoadRef.current === load) historyLoadRef.current = null;
+    }
+  }
+
+  async function loadHistory() {
+    setLoading(true);
+    const pending = new Map<string, ActionRecord>();
+    pendingHistoryUpdatesRef.current = pending;
+    let snapshotId: number | null = null;
+    try {
+      const snapshot = await invoke<{ id: number; count: number }>("begin_action_history_load");
+      snapshotId = snapshot.id;
+      const history: ActionRecord[] = [];
+      for (let offset = 0; offset < snapshot.count; offset += ACTION_HISTORY_LOAD_BATCH_SIZE) {
+        if (!mountedRef.current) return;
+        const batch = await invoke<ActionRecord[]>("get_action_history_batch", { id: snapshot.id, offset });
+        if (batch.length !== Math.min(ACTION_HISTORY_LOAD_BATCH_SIZE, snapshot.count - offset)) {
+          throw new Error("Action history returned an incomplete batch.");
+        }
+        history.push(...batch);
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+      if (mountedRef.current) {
+        setRecords(pending.size ? mergeActionRecords(history, [...pending.values()]) : history);
+        setError(null);
+      }
+    } catch (reason) {
+      if (mountedRef.current) {
+        setRecords((current) => mergeActionRecords(current, [...pending.values()]));
+        setError(`Could not refresh action history: ${String(reason)}`);
+      }
+    } finally {
+      pendingHistoryUpdatesRef.current = null;
+      if (snapshotId !== null) {
+        try {
+          await invoke("release_action_history_snapshot", { id: snapshotId });
+        } catch (reason) {
+          if (mountedRef.current) setError(`Could not release action history snapshot: ${String(reason)}`);
+          else console.error("Could not release action history snapshot:", reason);
+        }
+      }
+      if (mountedRef.current) setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
+    mountedRef.current = true;
+    let unlistenRecord: (() => void) | undefined;
+    let unlistenError: (() => void) | undefined;
+    let unlistenRebuilt: (() => void) | undefined;
+    void listen<ActionRecord>("action-record", (event) => {
+      if (pendingHistoryUpdatesRef.current) pendingHistoryUpdatesRef.current.set(event.payload.id, event.payload);
+      else setRecords((current) => mergeActionRecords(current, [event.payload]));
+    }).then((cleanup) => {
+      if (active) {
+        unlistenRecord = cleanup;
+        void refreshHistory();
+      } else cleanup();
+    }).catch((reason) => {
+      if (active) {
+        setError(`Could not subscribe to action history updates: ${String(reason)}`);
+        setLoading(false);
+      }
+    });
+    void listen<string>("action-history-error", (event) => {
+      setError(`Action history error: ${event.payload}`);
+    }).then((cleanup) => {
+      if (active) unlistenError = cleanup;
+      else cleanup();
+    }).catch((reason) => {
+      if (active) setError(`Could not subscribe to action history errors: ${String(reason)}`);
+    });
+    void listen("action-history-rebuilt", () => {
+      void refreshHistory();
+    }).then((cleanup) => {
+      if (active) unlistenRebuilt = cleanup;
+      else cleanup();
+    }).catch((reason) => {
+      if (active) setError(`Could not subscribe to action history rebuilds: ${String(reason)}`);
+    });
+    return () => {
+      active = false;
+      mountedRef.current = false;
+      unlistenRecord?.();
+      unlistenError?.();
+      unlistenRebuilt?.();
+    };
+  }, []);
+
+  return { records, error, loading, refreshHistory };
 }
 
 type ActionHistoryTab = "combat-offensive" | "combat-defense" | "noncombat";
@@ -2417,8 +2556,7 @@ function matchesBooleanFilter(value: boolean | null, filter: ActionHistoryBoolea
 }
 
 function ActionHistoryWindow() {
-  const [records, setRecords] = useState<ActionRecord[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const { records, error, loading, refreshHistory } = useActionHistory();
   const [activeTab, setActiveTab] = useState<ActionHistoryTab>("combat-offensive");
   const [sortBarExpanded, setSortBarExpanded] = useState(false);
   const [filterBarExpanded, setFilterBarExpanded] = useState(false);
@@ -2429,10 +2567,6 @@ function ActionHistoryWindow() {
   const [activeCharacter, setActiveCharacter] = useState<string | null>(null);
   const [characterError, setCharacterError] = useState<string | null>(null);
   const nextFilterId = useRef(2);
-  const [loading, setLoading] = useState(true);
-  const pendingHistoryUpdatesRef = useRef<Map<string, ActionRecord> | null>(null);
-  const historyLoadRef = useRef<Promise<void> | null>(null);
-  const mountedRef = useRef(false);
   const [shownCount, setShownCount] = useState(ACTION_HISTORY_PAGE_SIZE);
   const tabs: { id: ActionHistoryTab; label: string }[] = [
     { id: "combat-offensive", label: "Combat Offensive" },
@@ -2540,107 +2674,6 @@ function ActionHistoryWindow() {
       </select>
     </label>
   );
-
-  async function refreshHistory() {
-    while (historyLoadRef.current) {
-      await historyLoadRef.current;
-      if (!mountedRef.current) return;
-    }
-    const load = loadHistory();
-    historyLoadRef.current = load;
-    try {
-      await load;
-    } finally {
-      if (historyLoadRef.current === load) historyLoadRef.current = null;
-    }
-  }
-
-  async function loadHistory() {
-    setLoading(true);
-    const pending = new Map<string, ActionRecord>();
-    pendingHistoryUpdatesRef.current = pending;
-    let snapshotId: number | null = null;
-    try {
-      const snapshot = await invoke<{ id: number; count: number }>("begin_action_history_load");
-      snapshotId = snapshot.id;
-      const history: ActionRecord[] = [];
-      for (let offset = 0; offset < snapshot.count; offset += ACTION_HISTORY_LOAD_BATCH_SIZE) {
-        if (!mountedRef.current) return;
-        const batch = await invoke<ActionRecord[]>("get_action_history_batch", { id: snapshot.id, offset });
-        if (batch.length !== Math.min(ACTION_HISTORY_LOAD_BATCH_SIZE, snapshot.count - offset)) {
-          throw new Error("Action history returned an incomplete batch.");
-        }
-        history.push(...batch);
-        await new Promise<void>((resolve) => setTimeout(resolve, 0));
-      }
-      if (mountedRef.current) {
-        setRecords(pending.size ? mergeActionRecords(history, [...pending.values()]) : history);
-        setError(null);
-      }
-    } catch (reason) {
-      if (mountedRef.current) {
-        setRecords((current) => mergeActionRecords(current, [...pending.values()]));
-        setError(`Could not refresh action history: ${String(reason)}`);
-      }
-    } finally {
-      pendingHistoryUpdatesRef.current = null;
-      if (snapshotId !== null) {
-        try {
-          await invoke("release_action_history_snapshot", { id: snapshotId });
-        } catch (reason) {
-          if (mountedRef.current) setError(`Could not release action history snapshot: ${String(reason)}`);
-          else console.error("Could not release action history snapshot:", reason);
-        }
-      }
-      if (mountedRef.current) setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    let active = true;
-    mountedRef.current = true;
-    let unlistenRecord: (() => void) | undefined;
-    let unlistenError: (() => void) | undefined;
-    void listen<ActionRecord>("action-record", (event) => {
-      if (pendingHistoryUpdatesRef.current) pendingHistoryUpdatesRef.current.set(event.payload.id, event.payload);
-      else setRecords((current) => mergeActionRecords(current, [event.payload]));
-    }).then((cleanup) => {
-      if (active) {
-        unlistenRecord = cleanup;
-        void refreshHistory();
-      }
-      else cleanup();
-    }).catch((reason) => {
-      if (active) {
-        setError(`Could not subscribe to action history updates: ${String(reason)}`);
-        setLoading(false);
-      }
-    });
-    void listen<string>("action-history-error", (event) => {
-      setError(`Action history error: ${event.payload}`);
-    }).then((cleanup) => {
-      if (active) unlistenError = cleanup;
-      else cleanup();
-    }).catch((reason) => {
-      if (active) setError(`Could not subscribe to action history errors: ${String(reason)}`);
-    });
-    let unlistenRebuilt: (() => void) | undefined;
-    void listen("action-history-rebuilt", () => {
-      void refreshHistory();
-    }).then((cleanup) => {
-      if (active) unlistenRebuilt = cleanup;
-      else cleanup();
-    }).catch((reason) => {
-      if (active) setError(`Could not subscribe to action history rebuilds: ${String(reason)}`);
-    });
-    return () => {
-      active = false;
-      mountedRef.current = false;
-      unlistenRecord?.();
-      unlistenError?.();
-      unlistenRebuilt?.();
-    };
-  }, []);
 
   return (
     <main className="raw-window-page">
@@ -2867,6 +2900,164 @@ function ActionHistoryWindow() {
             Show more ({shownCount} of {visibleRecords.length} shown)
           </button>
         )}
+      </div>
+    </main>
+  );
+}
+
+const skillStatisticColumns: { id: SkillStatistic; label: string }[] = [
+  { id: "hits", label: "Hits" },
+  { id: "crits", label: "Crits" },
+  { id: "stuns", label: "Stuns" },
+  { id: "co", label: "CO" },
+  { id: "trips", label: "Trips" },
+  { id: "breaks", label: "Breaks" },
+];
+
+function SkillStatisticsWindow() {
+  const { records, error, loading, refreshHistory } = useActionHistory();
+  const [snapshot, setSnapshot] = useState<ParserSnapshot | null>(null);
+  const [parserError, setParserError] = useState<string | null>(null);
+  const [selection, setSelection] = useState<ActionHistoryCharacterSelection>({ kind: "default" });
+  const [skillSet, setSkillSet] = useState("Dual Axes");
+  const [comparison, setComparison] = useState<SuccessComparison>("");
+  const [successValue, setSuccessValue] = useState("");
+  const [columns, setColumns] = useState<SkillStatistic[]>(() => skillStatisticColumns.map((column) => column.id));
+  const [hiddenSkills, setHiddenSkills] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    let active = true;
+    let receivedUpdate = false;
+    let unlisten: (() => void) | undefined;
+    void listen<ParserSnapshot>("parser-snapshot", (event) => {
+      receivedUpdate = true;
+      if (active) {
+        setSnapshot(event.payload);
+        setParserError(null);
+      }
+    }).then((cleanup) => {
+      if (!active) {
+        cleanup();
+        return;
+      }
+      unlisten = cleanup;
+      void invoke<ParserSnapshot>("get_parser_snapshot").then((current) => {
+        if (active && !receivedUpdate) setSnapshot(current);
+      }).catch((reason) => {
+        if (active) setParserError(`Could not load character state: ${String(reason)}`);
+      });
+    }).catch((reason) => {
+      if (active) setParserError(`Could not subscribe to character state: ${String(reason)}`);
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const characters = useMemo(() => [...new Set([
+    ...records.map((record) => record.character || ""),
+    ...(snapshot?.characters.map((character) => character.name) ?? []),
+    ...(snapshot?.active_character ? [snapshot.active_character] : []),
+  ])].sort((a, b) => a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)), [records, snapshot]);
+  const character = selection.kind === "character" && characters.includes(selection.name)
+    ? selection.name
+    : snapshot?.active_character ?? characters[0] ?? null;
+  const rows = useMemo(() => {
+    const selectedRecords = selection.kind === "any"
+      ? records
+      : records.filter((record) => character !== null && (record.character || "") === character);
+    const selectedCharacters = selection.kind === "any"
+      ? snapshot?.characters ?? []
+      : snapshot?.characters.filter((item) => item.name === character) ?? [];
+    const learnedSkills = selectedCharacters.flatMap((item) => Object.keys(item.skills));
+    return calculateSkillStatistics(selectedRecords, skillSet, learnedSkills, comparison, successValue)
+      .sort((a, b) => Number(hiddenSkills.has(`${skillSet}:${a.name}`)) - Number(hiddenSkills.has(`${skillSet}:${b.name}`))
+        || a.name.localeCompare(b.name));
+  }, [records, snapshot, selection.kind, character, skillSet, comparison, successValue, hiddenSkills]);
+
+  return (
+    <main className="raw-window-page">
+      <header className="raw-window-header">
+        <span>Skill Statistics{loading ? " – Loading action history, please wait…" : ""}</span>
+        <div className="raw-window-actions">
+          <button type="button" disabled={loading} onClick={() => void refreshHistory()}>Refresh</button>
+        </div>
+      </header>
+      <section className="action-history-toolbar" aria-label="Skill statistics filters">
+        <div className="action-history-controls">
+          <label className="action-history-control">
+            <span>Character</span>
+            <select
+              value={selection.kind === "any" ? "any" : `character:${character ?? ""}`}
+              onChange={(event) => setSelection(event.target.value === "any"
+                ? { kind: "any" }
+                : { kind: "character", name: event.target.value.slice("character:".length) })}
+            >
+              {character === null && <option value="character:">No character</option>}
+              <option value="any">Any</option>
+              {characters.map((name) => <option key={name} value={`character:${name}`}>{name || "Unknown character"}</option>)}
+            </select>
+          </label>
+          <label className="action-history-control">
+            <span>Skill set</span>
+            <select value={skillSet} onChange={(event) => setSkillSet(event.target.value)}>
+              {skillSets.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+          <label className="action-history-control">
+            <span>Success</span>
+            <select value={comparison} onChange={(event) => setComparison(event.target.value as SuccessComparison)}>
+              <option value="">Any</option>
+              <option value="greaterThanOrEqual">Greater than or equal to</option>
+              <option value="lessThanOrEqual">Less than or equal to</option>
+            </select>
+          </label>
+          {comparison && <label className="action-history-control">
+            <span>Success value</span>
+            <input type="number" min="1" max="100" value={successValue} onChange={(event) => setSuccessValue(event.target.value)} />
+          </label>}
+        </div>
+        <div className="skill-statistics-columns" aria-label="Visible statistics">
+          {skillStatisticColumns.map((column) => <label key={column.id}>
+            <input type="checkbox" checked={columns.includes(column.id)} onChange={(event) => {
+              const checked = event.target.checked;
+              setColumns((current) => checked ? [...current, column.id] : current.filter((id) => id !== column.id));
+            }} />
+            {column.label}
+          </label>)}
+        </div>
+      </section>
+      {parserError && <div className="audit-error">{parserError}</div>}
+      {error && <div className="audit-error">{error}</div>}
+      <div className="skill-statistics-content">
+        <p>Percentages are based on matching attempts. Trips include recorded knockdowns.</p>
+        {rows.length === 0
+          ? <p>No classified actions or matching character skills for this skill set.</p>
+          : <table>
+            <thead><tr><th scope="col">Skill</th><th scope="col">Count</th>{skillStatisticColumns.filter((column) => columns.includes(column.id))
+              .map((column) => <th scope="col" key={column.id}>{column.label}</th>)}</tr></thead>
+            <tbody>{rows.map((row) => {
+              const key = `${skillSet}:${row.name}`;
+              const enabled = !hiddenSkills.has(key);
+              return <tr key={key}>
+                <th scope="row"><label><input type="checkbox" checked={enabled} onChange={(event) => {
+                  const checked = event.target.checked;
+                  setHiddenSkills((current) => {
+                    const next = new Set(current);
+                    if (checked) next.delete(key);
+                    else next.add(key);
+                    return next;
+                  });
+                }} /> {row.name}</label></th>
+                <td>{enabled ? row.attempts : "—"}</td>
+                {skillStatisticColumns.filter((column) => columns.includes(column.id)).map((column) =>
+                  <td key={column.id}>{enabled && row.attempts > 0
+                    ? `${Number(((row.counts[column.id] / row.attempts) * 100).toFixed(2))}%`
+                    : "—"}</td>)}
+              </tr>;
+            })}</tbody>
+          </table>}
       </div>
     </main>
   );
@@ -5170,6 +5361,9 @@ function App() {
   }
   if (windowType === "action-history") {
     return <ActionHistoryWindow />;
+  }
+  if (windowType === "skill-statistics") {
+    return <SkillStatisticsWindow />;
   }
   if (windowType === "automation-settings") {
     return <AutomationSettingsWindow />;

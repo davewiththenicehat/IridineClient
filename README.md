@@ -189,6 +189,21 @@ the preceding filter's matches and shows its count and percentage of that input;
 when the input is empty, the percentage is 0%. Filters can be removed.
 History is read on a background thread and transferred to the window in batches.
 Live action updates received during loading are merged into the loaded history.
+Previously saved Wolf's Gyre results whose text says "but fail to connect" are
+corrected to misses when loaded, so a log replay is not required.
+
+**Tools → Skill Statistics** shows combat outcomes by classified action type.
+Choose a character (or **Any**) and a skill set, and optionally restrict
+success using the same comparison as Action History. Count shows the number of
+matching attempts for each skill, including misses. Each percentage uses all
+matching attempts for that skill as its denominator; a dash means there are no
+matching attempts or the skill is disabled. Trips use the recorded knockdown
+outcome. Column checkboxes control visibility, and unchecked skills move to the
+bottom. The current character is selected initially. Skill sets without
+classified actions will not have outcome statistics until parsing support is
+added; known character skill names beginning with the set name can still appear.
+The window uses the same latest 100,000 actions as Action History and updates
+as actions are recorded or history is rebuilt.
 
 Action history files are append-only while playing (a record is written when it starts, gets its result, and completes), and the latest line per action wins. At app startup and after a log replay, the files are compacted to one line per action. Unreadable lines (for example a torn last line after a crash) are skipped instead of blocking the load.
 
