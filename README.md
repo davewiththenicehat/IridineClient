@@ -189,15 +189,18 @@ the preceding filter's matches and shows its count and percentage of that input;
 when the input is empty, the percentage is 0%. Filters can be removed.
 History is read on a background thread and transferred to the window in batches.
 Live action updates received during loading are merged into the loaded history.
-Previously saved Wolf's Gyre results whose text says "but fail to connect" are
-corrected to misses when loaded, so a log replay is not required.
+For offensive and defensive combat, a hit means the roll is greater than
+success; equal or lower rolls are misses, regardless of the result text.
+Saved combat history is recalculated from those numbers when loaded, so a log
+replay is not required. Records missing either number have an unknown hit.
 
 **Tools → Skill Statistics** shows combat outcomes by classified action type.
 Choose a character (or **Any**) and a skill set, and optionally restrict
 success using the same comparison as Action History. Count shows the number of
-matching attempts for each skill, including misses. Each percentage uses all
-matching attempts for that skill as its denominator; a dash means there are no
-matching attempts or the skill is disabled. Trips use the recorded knockdown
+matching attempts for each skill, including misses. Percentages use matching
+attempts as their denominator, except that Hits excludes attempts with an
+unknown hit. A dash means there are no applicable attempts or the skill is
+disabled. Trips use the recorded knockdown
 outcome. Column checkboxes control visibility, and unchecked skills move to the
 bottom. The current character is selected initially. Skill sets without
 classified actions will not have outcome statistics until parsing support is

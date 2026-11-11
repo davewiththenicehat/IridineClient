@@ -25,8 +25,19 @@ test("groups classified action types and counts matching outcomes per attempt", 
   assert.deepEqual(rows, [{
     name: "Harrowing",
     attempts: 2,
+    hitAttempts: 2,
     counts: { hits: 1, crits: 1, stuns: 1, co: 1, trips: 1, breaks: 1 },
   }]);
+});
+
+test("unknown hit outcomes are excluded from the hit rate denominator", () => {
+  const rows = calculateSkillStatistics([
+    action("Dual Axes Harrowing", "dual_axes.harrowing", 80, { hit: true }),
+    action("Dual Axes Harrowing", "dual_axes.harrowing", 80, { hit: null }),
+  ], "Dual Axes", [], "", "");
+  assert.equal(rows[0].attempts, 2);
+  assert.equal(rows[0].hitAttempts, 1);
+  assert.equal(rows[0].counts.hits, 1);
 });
 
 test("success comparison includes boundaries and keeps zero-match rows", () => {

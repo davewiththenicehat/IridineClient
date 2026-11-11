@@ -1036,13 +1036,8 @@ fn read_action_history_files(
         records.drain(..records.len() - MAX_ACTION_HISTORY_RECORDS);
     }
     for record in &mut records {
-        if record.action_type == "dual_axes.wolfs_gyre"
-            && record.outcome.hit == Some(true)
-            && record.outcome.action.as_deref().is_some_and(|action| {
-                is_wolfs_gyre_miss(&action.to_lowercase())
-            })
-        {
-            record.outcome.hit = Some(false);
+        if is_combat_action_type(&record.action_type) {
+            record.outcome.hit = combat_hit(record.outcome.success, record.outcome.roll);
         }
     }
     Ok(records)
@@ -1563,6 +1558,10 @@ fn indicates_bone_break(line: &str) -> bool {
     break_phrases.iter().any(|phrase| lower.contains(phrase)) || shatters_pronoun
 }
 
+fn combat_hit(success: Option<u32>, roll: Option<u32>) -> Option<bool> {
+    success.zip(roll).map(|(success, roll)| roll > success)
+}
+
 fn update_action_outcome(
     action: &mut ActionRecord,
     line: &str,
@@ -1575,30 +1574,10 @@ fn update_action_outcome(
     let lower = line.to_lowercase();
     if is_result_line {
         if let Some((success, roll)) = parse_success_result(line) {
-            if !is_combat_action_type(&action.action_type) || success >= 5 {
-                action.outcome.success = Some(success);
-                action.outcome.roll = roll;
-            }
-            if roll.is_some()
-                && (!is_combat_action_type(&action.action_type) || success >= 5)
-                && !action.action_type.starts_with("noncombat.")
-                && action.action_type != "action.unclassified"
-            {
-                action.outcome.hit = Some(if action.action_type == "combat.defense" {
-                    ![
-                        " miss ",
-                        " misses ",
-                        " but miss",
-                        " but fail",
-                        " pass over your head",
-                        " passes over your head",
-                    ]
-                    .iter()
-                    .any(|phrase| lower.contains(phrase))
-                } else {
-                    !(lower.contains(" but miss")
-                        || is_wolfs_gyre_miss(&lower))
-                });
+            action.outcome.success = Some(success);
+            action.outcome.roll = roll;
+            if is_combat_action_type(&action.action_type) {
+                action.outcome.hit = combat_hit(Some(success), roll);
             }
         }
         action.outcome.action = Some(line.trim().to_string());
@@ -3046,17 +3025,17 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
 
     if !source_line.trim_start().starts_with("[Success:") {
         if let Some((success, Some(roll))) = parse_success_result(&line) {
-            let is_miss = lower.contains(" but miss") || lower.contains(" but misses");
+            let hit = roll > success;
             let target = infer_combat_target(&line);
             if let Some(target) = target.as_deref() {
                 update_target(parser, character_name.clone(), target, &line);
             }
             push_parser_event(
                 parser,
-                if is_miss {
-                    "combat.attack.miss"
-                } else {
+                if hit {
                     "combat.attack.hit"
+                } else {
+                    "combat.attack.miss"
                 },
                 character_name.clone(),
                 &line,
@@ -3065,7 +3044,7 @@ fn process_game_line(parser: &mut ParserState, source_line: &str) {
                 serde_json::json!({
                     "success": success,
                     "roll": roll,
-                    "hit": !is_miss,
+                    "hit": hit,
                     "target": target
                 }),
             );
@@ -4829,7 +4808,7 @@ mod tests {
     }
 
     #[test]
-    fn wolfs_gyre_miss_is_recorded_as_a_miss() {
+    fn combat_hits_use_roll_and_success_instead_of_result_text() {
         let miss = "[Success: 5, Roll: 5] You pivot through a rotational chop at a soldier with your axes, but fail to connect. A soldier avoids your attack.";
         let hit = "[Success: 5, Roll: 94] You pivot through a complete rotation, chopping into a soldier with your axe before bringing your other axe around!";
         let mut action = history_test_record("gyre", 0, "completed");
@@ -4837,10 +4816,24 @@ mod tests {
         update_action_outcome(&mut action, miss, true, None);
         assert_eq!(action.outcome.success, Some(5));
         assert_eq!(action.outcome.hit, Some(false));
+        update_action_outcome(&mut action, &miss.replace("Roll: 5", "Roll: 6"), true, None);
+        assert_eq!(action.outcome.hit, Some(true));
         update_action_outcome(&mut action, hit, true, None);
         assert_eq!(action.outcome.hit, Some(true));
+        update_action_outcome(&mut action, &hit.replace("Roll: 94", "Roll: 4"), true, None);
+        assert_eq!(action.outcome.hit, Some(false));
+        update_action_outcome(&mut action, hit, true, None);
         update_action_outcome(&mut action, "A follow-up strike fails to connect.", false, None);
         assert_eq!(action.outcome.hit, Some(true));
+
+        for action_type in ["combat.defense", "combat.unclassified", "dual_axes.harrowing"] {
+            action.action_type = action_type.to_string();
+            for (success, roll, expected) in [(50, 49, false), (50, 50, false), (50, 51, true)] {
+                let result = format!("[Success: {success}, Roll: {roll}] The attack misses.");
+                update_action_outcome(&mut action, &result, true, None);
+                assert_eq!(action.outcome.hit, Some(expected), "{action_type}: {result}");
+            }
+        }
 
         let character = "Test character";
         let parser = Arc::new(Mutex::new(ParserState {
@@ -4857,7 +4850,7 @@ mod tests {
     }
 
     #[test]
-    fn action_history_corrects_saved_wolfs_gyre_misses() {
+    fn action_history_recalculates_saved_combat_hits() {
         let directory = std::env::temp_dir().join(format!(
             "iridine-gyre-history-test-{}-{}",
             std::process::id(),
@@ -4867,22 +4860,39 @@ mod tests {
         let mut miss = history_test_record("miss", 1, "completed");
         miss.action_type = "dual_axes.wolfs_gyre".to_string();
         miss.outcome.hit = Some(true);
+        miss.outcome.success = Some(5);
+        miss.outcome.roll = Some(5);
         miss.outcome.action = Some("[Success: 5, Roll: 5] You pivot through a rotational chop at a soldier, but fail to connect.".to_string());
         let mut hit = miss.clone();
         hit.id = "hit".to_string();
         hit.sent_at_ms = 2;
+        hit.outcome.hit = Some(false);
+        hit.outcome.roll = Some(94);
         hit.outcome.action = Some("[Success: 5, Roll: 94] You pivot through a complete rotation, chopping into a soldier!".to_string());
         let mut other = miss.clone();
         other.id = "other".to_string();
         other.sent_at_ms = 3;
-        other.action_type = "dual_axes.harrowing".to_string();
+        other.action_type = "combat.defense".to_string();
+        other.outcome.roll = Some(6);
+        let mut unknown = miss.clone();
+        unknown.id = "unknown".to_string();
+        unknown.sent_at_ms = 4;
+        unknown.outcome.roll = None;
+        let mut noncombat = miss.clone();
+        noncombat.id = "noncombat".to_string();
+        noncombat.sent_at_ms = 5;
+        noncombat.action_type = "action.unclassified".to_string();
         write_action_record_to(&directory, &miss).unwrap();
         write_action_record_to(&directory, &hit).unwrap();
         write_action_record_to(&directory, &other).unwrap();
+        write_action_record_to(&directory, &unknown).unwrap();
+        write_action_record_to(&directory, &noncombat).unwrap();
         let records = read_action_history(&directory).unwrap();
         assert_eq!(records.iter().map(|record| record.outcome.hit).collect::<Vec<_>>(),
-            vec![Some(false), Some(true), Some(true)]);
+            vec![Some(false), Some(true), Some(true), None, Some(true)]);
         fs::remove_file(directory.join("combat-offensive.jsonl")).unwrap();
+        fs::remove_file(directory.join("combat-defensive.jsonl")).unwrap();
+        fs::remove_file(directory.join("action-history.jsonl")).unwrap();
         fs::remove_dir(directory).unwrap();
     }
 
@@ -5061,7 +5071,7 @@ mod tests {
     }
 
     #[test]
-    fn identifies_confirmed_forced_stance_correction_and_attack_miss() {
+    fn identifies_confirmed_forced_stance_correction_and_attack_hit() {
         let mut parser = ParserState::default();
         process_input_chunk(
             &mut parser,
@@ -5086,7 +5096,7 @@ mod tests {
             parser
                 .events
                 .iter()
-                .any(|event| event.event_type == "combat.attack.miss")
+                .any(|event| event.event_type == "combat.attack.hit" && event.data["hit"] == true)
         );
         assert_eq!(
             parser
@@ -5537,7 +5547,7 @@ mod tests {
         assert_eq!(action.state_before.target.as_deref(), Some("dummy"));
         assert_eq!(action.outcome.success, Some(72));
         assert_eq!(action.outcome.roll, Some(41));
-        assert_eq!(action.outcome.hit, Some(true));
+        assert_eq!(action.outcome.hit, Some(false));
         assert_eq!(action.outcome.triggered_co, Some(true));
         assert!(action.busy_started_at_ms.is_some());
         assert!(action.busy_ended_at_ms.is_some());
@@ -5550,7 +5560,7 @@ mod tests {
             action
                 .events
                 .iter()
-                .any(|event| event == "combat.attack.hit")
+                .any(|event| event == "combat.attack.miss")
         );
         assert!(
             parser
@@ -6288,7 +6298,7 @@ mod tests {
         let action = parser.action_updates.last().unwrap();
         assert_eq!(action.action_type, "combat.unclassified");
         assert_eq!(action.command, "macro_target");
-        assert_eq!(action.outcome.hit, Some(false));
+        assert_eq!(action.outcome.hit, Some(true));
         assert!(action.busy_duration_ms.is_some());
         assert_eq!(action.status, "completed");
     }
@@ -6435,7 +6445,7 @@ mod tests {
             );
             let action = parser.active_action.as_ref().unwrap();
             assert_eq!(action.action_type, "combat.unclassified");
-            assert_eq!(action.outcome.hit, Some(false));
+            assert_eq!(action.outcome.hit, Some(true));
             assert!(
                 action
                     .outcome

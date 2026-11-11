@@ -26,6 +26,7 @@ type StatisticRecord = {
 export type SkillStatisticsRow = {
   name: string;
   attempts: number;
+  hitAttempts: number;
   counts: Record<SkillStatistic, number>;
 };
 
@@ -45,6 +46,7 @@ export function calculateSkillStatistics(
   const newRow = (name: string): SkillStatisticsRow => ({
     name,
     attempts: 0,
+    hitAttempts: 0,
     counts: { hits: 0, crits: 0, stuns: 0, co: 0, trips: 0, breaks: 0 },
   });
 
@@ -65,6 +67,7 @@ export function calculateSkillStatistics(
         || (comparison === "lessThanOrEqual" && success > threshold)) continue;
     }
     row.attempts++;
+    if (record.outcome.hit !== null) row.hitAttempts++;
     if (record.outcome.hit === true) row.counts.hits++;
     if (record.outcome.crit) row.counts.crits++;
     if (record.outcome.causedStun) row.counts.stuns++;

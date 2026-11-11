@@ -3031,7 +3031,7 @@ function SkillStatisticsWindow() {
       {parserError && <div className="audit-error">{parserError}</div>}
       {error && <div className="audit-error">{error}</div>}
       <div className="skill-statistics-content">
-        <p>Percentages are based on matching attempts. Trips include recorded knockdowns.</p>
+        <p>Percentages are based on matching attempts; Hits excludes attempts with an unknown hit. Trips include recorded knockdowns.</p>
         {rows.length === 0
           ? <p>No classified actions or matching character skills for this skill set.</p>
           : <table>
@@ -3051,10 +3051,12 @@ function SkillStatisticsWindow() {
                   });
                 }} /> {row.name}</label></th>
                 <td>{enabled ? row.attempts : "—"}</td>
-                {skillStatisticColumns.filter((column) => columns.includes(column.id)).map((column) =>
-                  <td key={column.id}>{enabled && row.attempts > 0
-                    ? `${Number(((row.counts[column.id] / row.attempts) * 100).toFixed(2))}%`
-                    : "—"}</td>)}
+                {skillStatisticColumns.filter((column) => columns.includes(column.id)).map((column) => {
+                  const denominator = column.id === "hits" ? row.hitAttempts : row.attempts;
+                  return <td key={column.id}>{enabled && denominator > 0
+                    ? `${Number(((row.counts[column.id] / denominator) * 100).toFixed(2))}%`
+                    : "—"}</td>;
+                })}
               </tr>;
             })}</tbody>
           </table>}
