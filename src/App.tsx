@@ -2365,6 +2365,10 @@ type ActionHistoryTab = "combat-offensive" | "combat-defense" | "noncombat";
 type ActionHistorySort = "date" | "character" | "actionType";
 type ActionHistoryBooleanFilter = "any" | "true" | "false";
 type ActionHistorySuccessComparison = "" | "greaterThanOrEqual" | "lessThanOrEqual";
+type ActionHistoryCharacterSelection =
+  | { kind: "default" }
+  | { kind: "any" }
+  | { kind: "character"; name: string };
 
 type ActionHistoryFilter = {
   id: number;
@@ -2421,7 +2425,7 @@ function ActionHistoryWindow() {
   const [sortBy, setSortBy] = useState<ActionHistorySort>("date");
   const [sortDirection, setSortDirection] = useState<"newest" | "oldest">("newest");
   const [filters, setFilters] = useState<ActionHistoryFilter[]>(() => [createActionHistoryFilter(1)]);
-  const [selectedCharacter, setSelectedCharacter] = useState<string | null>(null);
+  const [characterSelection, setCharacterSelection] = useState<ActionHistoryCharacterSelection>({ kind: "default" });
   const [activeCharacter, setActiveCharacter] = useState<string | null>(null);
   const [characterError, setCharacterError] = useState<string | null>(null);
   const nextFilterId = useRef(2);
@@ -2437,8 +2441,8 @@ function ActionHistoryWindow() {
   ];
   const characters = useMemo(() => [...new Set(records.map((record) => record.character || ""))]
     .sort((a, b) => a === "" ? 1 : b === "" ? -1 : a.localeCompare(b)), [records]);
-  const character = selectedCharacter !== null && characters.includes(selectedCharacter)
-    ? selectedCharacter
+  const character = characterSelection.kind === "character" && characters.includes(characterSelection.name)
+    ? characterSelection.name
     : activeCharacter !== null && characters.includes(activeCharacter)
       ? activeCharacter : characters[0] ?? null;
   useEffect(() => {
@@ -2452,10 +2456,11 @@ function ActionHistoryWindow() {
   }, []);
   useEffect(() => {
     setShownCount(ACTION_HISTORY_PAGE_SIZE);
-  }, [activeTab, sortBy, sortDirection, filters, character]);
-  const characterRecords = useMemo(() => character === null ? [] : records.filter(
-    (record) => (record.character || "") === character,
-  ), [records, character]);
+  }, [activeTab, sortBy, sortDirection, filters, character, characterSelection.kind]);
+  const characterRecords = useMemo(() => characterSelection.kind === "any"
+    ? records
+    : character === null ? [] : records.filter((record) => (record.character || "") === character),
+  [records, character, characterSelection.kind]);
   const actionTypes = useMemo(() => [...new Set(
     records
       .filter((record) => getActionHistoryTab(record) === activeTab)
@@ -2692,9 +2697,19 @@ function ActionHistoryWindow() {
             <strong>Filters</strong>
             <label className="action-history-control action-history-character-select">
               <span>Character</span>
-              <select value={character ?? ""} onChange={(event) => setSelectedCharacter(event.target.value)} disabled={characters.length === 0}>
-                {characters.length === 0 && <option value="">No characters</option>}
-                {characters.map((name) => <option key={name} value={name}>{name || "Unknown character"}</option>)}
+              <select
+                value={characterSelection.kind === "any" ? "any" : `character:${character ?? ""}`}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setCharacterSelection(value === "any"
+                    ? { kind: "any" }
+                    : { kind: "character", name: value.slice("character:".length) });
+                }}
+                disabled={characters.length === 0}
+              >
+                {characters.length === 0 && <option value="character:">No characters</option>}
+                <option value="any">Any</option>
+                {characters.map((name) => <option key={name} value={`character:${name}`}>{name || "Unknown character"}</option>)}
               </select>
             </label>
           </div>
