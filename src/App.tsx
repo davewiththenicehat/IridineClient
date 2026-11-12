@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
-import { MiniMapTerrainDefs, MiniMapTerrainOverlay, assignRoomTerrain, parseQuickDescription, type QuickDescription } from "./minimapTerrain";
+import { MiniMapTerrainDefs, MiniMapTerrainOverlay, RoomTerrainTracker, parseQuickDescription, type Terrain } from "./minimapTerrain";
 import { matchesAutomationCharacter } from "./automationCharacter";
 import { calculateSkillStatistics, skillSets, type SkillStatistic, type SuccessComparison } from "./skillStatistics";
 import "./App.css";
@@ -649,8 +649,7 @@ function CompassModule({ exits, onMove }: { exits: CompassExits; onMove: (direct
   );
 }
 
-function MiniMap({ rooms, exits, description }: { rooms: MapRoom[]; exits: MapExit[]; description: QuickDescription | null }) {
-  const terrains = useMemo(() => assignRoomTerrain(rooms, description), [rooms, description]);
+function MiniMap({ rooms, exits, terrains }: { rooms: MapRoom[]; exits: MapExit[]; terrains: (Terrain | null)[] }) {
   return <section className="module minimap-module" aria-label="Mini map">
     <div className="module-header"><span>Mini map</span></div>
     <svg className="minimap-svg" viewBox="0 0 240 240" aria-label="Nearby rooms and exits">
@@ -846,13 +845,13 @@ export function AutomationPreview({
   );
 }
 
-function Sidebar({ side, exits, onMove, rooms, mapExits, quickDescription = null, lines, rawStream, onCollapse, automation }: {
+function Sidebar({ side, exits, onMove, rooms, mapExits, terrains = [], lines, rawStream, onCollapse, automation }: {
   side: "left" | "right";
   exits: CompassExits;
   onMove: (direction: CompassDirection) => void;
   rooms: MapRoom[];
   mapExits: MapExit[];
-  quickDescription?: QuickDescription | null;
+  terrains?: (Terrain | null)[];
   lines: OutputLine[];
   rawStream: RawStreamEvent[];
   onCollapse?: () => void;
@@ -885,7 +884,7 @@ function Sidebar({ side, exits, onMove, rooms, mapExits, quickDescription = null
             <div className="sidebar-label">NAVIGATION</div>
           </div>
           <CompassModule exits={exits} onMove={onMove} />
-          <MiniMap rooms={rooms} exits={mapExits} description={quickDescription} />
+          <MiniMap rooms={rooms} exits={mapExits} terrains={terrains} />
         </>
       ) : (
         <>
@@ -1092,12 +1091,11 @@ function ClientApp() {
   const connectionStatusRef = useRef(connectionStatus);
   const [listenerReady, setListenerReady] = useState(false);
   const [compassExits, setCompassExits] = useState<CompassExits>(() => emptyCompassExits());
-  const [mapRooms, setMapRooms] = useState<MapRoom[]>([]);
+  const [mapRoomData, setMapRoomData] = useState<{ rooms: MapRoom[]; terrains: (Terrain | null)[] }>({ rooms: [], terrains: [] });
   const [mapExits, setMapExits] = useState<MapExit[]>([]);
   const latestRoomSkootRef = useRef("");
-  const [quickDescription, setQuickDescription] = useState<QuickDescription | null>(null);
   const quickDescriptionBufferRef = useRef("");
-  const quickDescriptionStateRef = useRef({ receivedAt: 0, consumed: true });
+  const roomTerrainTrackerRef = useRef(new RoomTerrainTracker());
   const latestExitSkootRef = useRef("");
   const suppressMapExitsRef = useRef(false);
   const lastMapSkootKindRef = useRef<MapSkootKind | null>(null);
@@ -1188,16 +1186,8 @@ function ClientApp() {
 
     const quick = parseQuickDescription(quickDescriptionBufferRef.current + filtered.visibleText);
     quickDescriptionBufferRef.current = quick.pending;
-    const quickState = quickDescriptionStateRef.current;
     if (quick.description) {
-      setQuickDescription(quick.description);
-      quickState.receivedAt = Date.now();
-      quickState.consumed = false;
-    }
-    // The description normally precedes its room list; reuse it once, otherwise the room (e.g. a dark one) has none.
-    if (filtered.mapEvents.some((event) => event.kind === "room" && !event.append)) {
-      if (quickState.consumed || Date.now() - quickState.receivedAt > 1500) setQuickDescription(null);
-      quickState.consumed = true;
+      roomTerrainTrackerRef.current.remember(quick.description, Date.now());
     }
 
     lastMapSkootKindRef.current = filtered.lastKind;
@@ -1222,7 +1212,12 @@ function ClientApp() {
         exitsChanged = true;
       }
     }
-    if (roomsChanged) setMapRooms(parseMapRooms(latestRoomSkootRef.current));
+    if (roomsChanged) {
+      const rooms = parseMapRooms(latestRoomSkootRef.current);
+      const newMessage = filtered.mapEvents.some((event) => event.kind === "room" && !event.append);
+      const terrains = roomTerrainTrackerRef.current.apply(rooms, newMessage, Date.now());
+      setMapRoomData({ rooms, terrains });
+    }
     if (exitsChanged || suppressMapExitsRef.current) setMapExits(parseMapExits(latestExitSkootRef.current));
   }
 
@@ -2017,7 +2012,7 @@ function ClientApp() {
             </button>
           ) : (
             <>
-              <Sidebar side="left" exits={compassExits} onMove={sendMovement} rooms={mapRooms} mapExits={mapExits} quickDescription={quickDescription} lines={lines} rawStream={rawStream} onCollapse={() => setLeftSidebarCollapsed(true)} />
+              <Sidebar side="left" exits={compassExits} onMove={sendMovement} rooms={mapRoomData.rooms} mapExits={mapExits} terrains={mapRoomData.terrains} lines={lines} rawStream={rawStream} onCollapse={() => setLeftSidebarCollapsed(true)} />
               <div
                 className="sidebar-resize-handle sidebar-resize-handle-right"
                 role="separator"
@@ -2121,7 +2116,7 @@ function ClientApp() {
                 side="right"
                 exits={compassExits}
                 onMove={sendMovement}
-                rooms={mapRooms}
+                rooms={mapRoomData.rooms}
                 mapExits={mapExits}
                 lines={lines}
                 rawStream={rawStream}

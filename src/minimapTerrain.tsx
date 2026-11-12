@@ -224,6 +224,23 @@ export function assignRoomTerrain(rooms: RoomBox[], description: QuickDescriptio
   return terrains;
 }
 
+export class RoomTerrainTracker {
+  private pending: { description: QuickDescription; receivedAt: number } | null = null;
+  private active: QuickDescription | null = null;
+
+  remember(description: QuickDescription, now: number) {
+    this.pending = { description, receivedAt: now };
+  }
+
+  apply(rooms: RoomBox[], newMessage: boolean, now: number): (Terrain | null)[] {
+    if (newMessage) {
+      this.active = this.pending && now - this.pending.receivedAt <= 1500 ? this.pending.description : null;
+      this.pending = null;
+    }
+    return assignRoomTerrain(rooms, this.active);
+  }
+}
+
 const patternByKind: Partial<Record<TerrainKind, string>> = {
   dirt: "dirt", bridge: "plank",
   interior: "plank", wood: "plank",
