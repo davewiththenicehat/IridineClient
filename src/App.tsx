@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { MiniMapTerrainDefs, MiniMapTerrainOverlay, assignRoomTerrain, parseQuickDescription, type QuickDescription } from "./minimapTerrain";
+import { matchesAutomationCharacter } from "./automationCharacter";
 import { calculateSkillStatistics, skillSets, type SkillStatistic, type SuccessComparison } from "./skillStatistics";
 import "./App.css";
 
@@ -747,10 +748,12 @@ function AiModule({ lines, rawStream }: { lines: OutputLine[]; rawStream: RawStr
   </section>;
 }
 
-function AutomationPreview({
+export function AutomationPreview({
   onEdit,
   settings,
   status,
+  characters,
+  activeCharacter,
   onStartScript,
   onStopScript,
   onToggleTrigger,
@@ -758,18 +761,38 @@ function AutomationPreview({
   onEdit: (section: "scripts" | "triggers") => void;
   settings: AutomationSettingsData;
   status: AutomationRuntimeStatus;
+  characters: string[];
+  activeCharacter: string | null;
   onStartScript: (scriptId: number) => void;
   onStopScript: (scriptId: number) => void;
   onToggleTrigger: (triggerId: number) => void;
 }) {
+  const [scriptCharacter, setScriptCharacter] = useState(activeCharacter ?? "");
+  const [triggerCharacter, setTriggerCharacter] = useState(activeCharacter ?? "");
+  useEffect(() => {
+    setScriptCharacter(activeCharacter ?? "");
+    setTriggerCharacter(activeCharacter ?? "");
+  }, [activeCharacter]);
+  const scripts = settings.scripts.filter((script) => matchesAutomationCharacter(script.character, scriptCharacter || null));
+  const triggers = settings.triggers.filter((trigger) => matchesAutomationCharacter(trigger.character, triggerCharacter || null));
+
+  function characterSelect(value: string, onChange: (value: string) => void, label: string) {
+    return <select className="automation-character-select" aria-label={label} value={value}
+      onChange={(event) => onChange(event.target.value)} disabled={characters.length === 0}>
+      {!value && <option value="" disabled>No character</option>}
+      {characters.map((name) => <option key={name} value={name}>{name}</option>)}
+    </select>;
+  }
+
   return (
     <section className="automation-preview" aria-label="Automation design preview">
       <section className="automation-group" aria-labelledby="automation-scripts-heading">
         <div className="automation-section-heading">
           <h3 id="automation-scripts-heading">Scripts</h3>
+          {characterSelect(scriptCharacter, setScriptCharacter, "Scripts character")}
           <button type="button" className="automation-edit-button" onClick={() => onEdit("scripts")}>Edit</button>
         </div>
-        {settings.scripts.map((script) => {
+        {scripts.map((script) => {
           const isRunning = status.scriptId === script.id;
           const runningStep = isRunning ? status.scriptStep : null;
           return (
@@ -784,6 +807,8 @@ function AutomationPreview({
                 <button
                   type="button"
                   className="automation-state-button"
+                  disabled={!isRunning && !matchesAutomationCharacter(script.character, activeCharacter)}
+                  title={!matchesAutomationCharacter(script.character, activeCharacter) ? "This script is assigned to another character." : undefined}
                   onClick={() => isRunning ? onStopScript(script.id) : onStartScript(script.id)}
                   aria-label={`${isRunning ? "Stop" : "Start"} ${script.name || "Untitled script"}`}
                 >{isRunning ? "Stop" : "Start"}</button>
@@ -792,15 +817,16 @@ function AutomationPreview({
             </article>
           );
         })}
-        {settings.scripts.length === 0 && <p className="automation-settings-help">No scripts. Select Edit to add one.</p>}
+        {scripts.length === 0 && <p className="automation-settings-help">No scripts for this character. Select Edit to add one.</p>}
       </section>
 
       <section className="automation-group" aria-labelledby="automation-triggers-heading">
         <div className="automation-section-heading">
           <h3 id="automation-triggers-heading">Triggers</h3>
+          {characterSelect(triggerCharacter, setTriggerCharacter, "Triggers character")}
           <button type="button" className="automation-edit-button" onClick={() => onEdit("triggers")}>Edit</button>
         </div>
-        {[...settings.triggers].sort((a, b) => a.priority - b.priority || a.id - b.id).map((trigger) => (
+        {[...triggers].sort((a, b) => a.priority - b.priority || a.id - b.id).map((trigger) => (
           <article className="automation-card automation-trigger" key={trigger.id}>
             <div className="automation-card-heading">
               <strong>{trigger.name || "Untitled trigger"}</strong>
@@ -814,7 +840,7 @@ function AutomationPreview({
             {trigger.enabled && <div className="automation-running-step">Running step: {status.triggerSteps[trigger.id] ?? "—"}</div>}
           </article>
         ))}
-        {settings.triggers.length === 0 && <p className="automation-settings-help">No triggers. Select Edit to add one.</p>}
+        {triggers.length === 0 && <p className="automation-settings-help">No triggers for this character. Select Edit to add one.</p>}
       </section>
     </section>
   );
@@ -833,6 +859,8 @@ function Sidebar({ side, exits, onMove, rooms, mapExits, quickDescription = null
   automation?: {
     settings: AutomationSettingsData;
     status: AutomationRuntimeStatus;
+    characters: string[];
+    activeCharacter: string | null;
     onStartScript: (scriptId: number) => void;
     onStopScript: (scriptId: number) => void;
     onToggleTrigger: (triggerId: number) => void;
@@ -898,6 +926,8 @@ function Sidebar({ side, exits, onMove, rooms, mapExits, quickDescription = null
                     onEdit={openAutomationSettingsWindow}
                     settings={automation.settings}
                     status={automation.status}
+                    characters={automation.characters}
+                    activeCharacter={automation.activeCharacter}
                     onStartScript={automation.onStartScript}
                     onStopScript={automation.onStopScript}
                     onToggleTrigger={automation.onToggleTrigger}
@@ -1299,10 +1329,6 @@ function ClientApp() {
     return () => runtime?.dispose();
   }, []);
 
-  useEffect(() => {
-    automationRuntimeRef.current?.observeCharacter(activeCharacter);
-  }, [activeCharacter]);
-
   function resizeRightSidebar(event: PointerEvent<HTMLDivElement>) {
     event.currentTarget.setPointerCapture(event.pointerId);
     resizingRightSidebar.current = true;
@@ -1510,14 +1536,15 @@ function ClientApp() {
     let refreshTimer: number | undefined;
     let unlistenSnapshot: (() => void) | undefined;
     let hasReportedError = false;
+    let snapshotVersion = 0;
     const refreshSnapshot = async () => {
+      const version = snapshotVersion;
       try {
         const snapshot = await invoke<ParserSnapshot>("get_parser_snapshot");
-        if (active) {
+        if (active && version === snapshotVersion) {
           setParserSnapshot(snapshot);
-          const character = snapshot.characters.find((item) => item.name === snapshot.active_character)
-            ?? snapshot.characters[0];
-          automationRuntimeRef.current?.observeCharacter(character);
+          const character = snapshot.characters.find((item) => item.name === snapshot.active_character);
+          automationRuntimeRef.current?.observeCharacter(character, snapshot.active_character);
           hasReportedError = false;
         }
       } catch (error) {
@@ -1528,10 +1555,10 @@ function ClientApp() {
       }
     };
     void listen<ParserSnapshot>("parser-snapshot", (event) => {
+      snapshotVersion += 1;
       setParserSnapshot(event.payload);
-      const character = event.payload.characters.find((item) => item.name === event.payload.active_character)
-        ?? event.payload.characters[0];
-      automationRuntimeRef.current?.observeCharacter(character);
+      const character = event.payload.characters.find((item) => item.name === event.payload.active_character);
+      automationRuntimeRef.current?.observeCharacter(character, event.payload.active_character);
     }).then((cleanup) => {
       if (active) unlistenSnapshot = cleanup;
       else cleanup();
@@ -2094,6 +2121,8 @@ function ClientApp() {
                 automation={{
                   settings: automationSettings,
                   status: automationStatus,
+                  characters: [...new Set([...(parserSnapshot?.characters.map((character) => character.name) ?? []), ...(parserSnapshot?.active_character ? [parserSnapshot.active_character] : [])])],
+                  activeCharacter: parserSnapshot?.active_character ?? null,
                   onStartScript: (scriptId) => automationRuntimeRef.current?.startScript(scriptId),
                   onStopScript: (scriptId) => automationRuntimeRef.current?.stopScript(scriptId),
                   onToggleTrigger: (triggerId) => {
@@ -3132,6 +3161,7 @@ type AutomationAfterTrigger = "resume" | "switch" | "stop";
 type AutomationTriggerPreview = {
   id: number;
   name: string;
+  character: string | null;
   priority: number;
   enabled: boolean;
   runWaitKind: AutomationTriggerRunWaitKind;
@@ -3141,7 +3171,8 @@ type AutomationTriggerPreview = {
   afterTrigger: AutomationAfterTrigger;
   switchScriptId: number | null;
 };
-type AutomationTriggerInput = Omit<AutomationTriggerPreview, "enabled" | "priority" | "runWaitKind" | "runWaitValue"> & {
+type AutomationTriggerInput = Omit<AutomationTriggerPreview, "character" | "enabled" | "priority" | "runWaitKind" | "runWaitValue"> & {
+  character?: string | null;
   enabled?: boolean;
   priority?: number;
   runWaitKind?: AutomationTriggerRunWaitKind;
@@ -3150,6 +3181,7 @@ type AutomationTriggerInput = Omit<AutomationTriggerPreview, "enabled" | "priori
 type AutomationScriptPreview = {
   id: number;
   name: string;
+  character: string | null;
   steps: AutomationStepPreview[];
   enabledTriggerIds: number[];
   disableTriggerOnStopIds: number[];
@@ -3158,7 +3190,8 @@ type AutomationSettingsData = {
   scripts: AutomationScriptPreview[];
   triggers: AutomationTriggerPreview[];
 };
-type AutomationScriptInput = Omit<AutomationScriptPreview, "disableTriggerOnStopIds"> & {
+type AutomationScriptInput = Omit<AutomationScriptPreview, "character" | "disableTriggerOnStopIds"> & {
+  character?: string | null;
   disableTriggerOnStopIds?: number[];
 };
 type AutomationSettingsInput = {
@@ -3218,6 +3251,7 @@ function isAutomationScript(value: unknown): value is AutomationScriptInput {
   const script = value as Record<string, unknown>;
   return typeof script.id === "number"
     && typeof script.name === "string"
+    && (script.character === undefined || script.character === null || (typeof script.character === "string" && script.character.length > 0))
     && Array.isArray(script.steps)
     && script.steps.every(isAutomationStep)
     && Array.isArray(script.enabledTriggerIds)
@@ -3232,6 +3266,7 @@ function isAutomationTrigger(value: unknown): value is AutomationTriggerInput {
   const trigger = value as Record<string, unknown>;
   return typeof trigger.id === "number"
     && typeof trigger.name === "string"
+    && (trigger.character === undefined || trigger.character === null || (typeof trigger.character === "string" && trigger.character.length > 0))
     && (trigger.priority === undefined || (typeof trigger.priority === "number" && Number.isInteger(trigger.priority) && trigger.priority > 0))
     && (trigger.enabled === undefined || typeof trigger.enabled === "boolean")
     && (trigger.runWaitKind === undefined
@@ -3288,6 +3323,7 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
       {
         id: 1,
         name: "Dual Axe Training",
+        character: null,
         steps: [
           { id: 1, action: "lb", waitKind: "busy", waitValue: "" },
           { id: 2, action: "st", waitKind: "busy", waitValue: "" },
@@ -3299,6 +3335,7 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
       {
         id: 2,
         name: "Rest and Recover",
+        character: null,
         steps: [{ id: 1, action: "", waitKind: "busy", waitValue: "" }],
         enabledTriggerIds: [],
         disableTriggerOnStopIds: [],
@@ -3308,6 +3345,7 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
       {
         id: 1,
         name: "Recover when fatigued",
+        character: null,
         priority: 1,
         enabled: false,
         runWaitKind: "immediate",
@@ -3320,6 +3358,7 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
       {
         id: 2,
         name: "Stop on health threshold",
+        character: null,
         priority: 2,
         enabled: false,
         runWaitKind: "immediate",
@@ -3333,7 +3372,7 @@ function createDefaultAutomationSettings(): AutomationSettingsData {
   };
 }
 
-function isAutomationSettingsData(value: unknown): value is AutomationSettingsInput {
+export function isAutomationSettingsData(value: unknown): value is AutomationSettingsInput {
   if (typeof value !== "object" || value === null) return false;
   const data = value as Record<string, unknown>;
   if (!Array.isArray(data.scripts) || !Array.isArray(data.triggers)) return false;
@@ -3341,6 +3380,8 @@ function isAutomationSettingsData(value: unknown): value is AutomationSettingsIn
     if (typeof trigger !== "object" || trigger === null) return false;
     const candidate = trigger as Record<string, unknown>;
     if (typeof candidate.id !== "number" || typeof candidate.name !== "string") return false;
+    if (candidate.character !== undefined && candidate.character !== null
+      && (typeof candidate.character !== "string" || !candidate.character.length)) return false;
     if (candidate.priority !== undefined
       && (typeof candidate.priority !== "number" || !Number.isInteger(candidate.priority) || candidate.priority < 1)) return false;
     if (candidate.enabled !== undefined && typeof candidate.enabled !== "boolean") return false;
@@ -3363,6 +3404,8 @@ function isAutomationSettingsData(value: unknown): value is AutomationSettingsIn
     if (typeof candidate.id !== "number" || typeof candidate.name !== "string"
       || !Array.isArray(candidate.steps) || !Array.isArray(candidate.enabledTriggerIds)
       || !candidate.enabledTriggerIds.every((id) => typeof id === "number")) return false;
+    if (candidate.character !== undefined && candidate.character !== null
+      && (typeof candidate.character !== "string" || !candidate.character.length)) return false;
     if (candidate.disableTriggerOnStopIds !== undefined
       && (!Array.isArray(candidate.disableTriggerOnStopIds)
         || !candidate.disableTriggerOnStopIds.every((id) => typeof id === "number"))) return false;
@@ -3371,11 +3414,12 @@ function isAutomationSettingsData(value: unknown): value is AutomationSettingsIn
   return validTriggers && validScripts;
 }
 
-function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationSettingsData {
+export function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationSettingsData {
   return {
     ...data,
     scripts: data.scripts.map((script) => ({
       ...script,
+      character: script.character ?? null,
       steps: script.steps.map((step) => ({ ...step, repeatOnFail: step.repeatOnFail ?? false })),
       disableTriggerOnStopIds: script.disableTriggerOnStopIds
         ?? [...script.enabledTriggerIds],
@@ -3383,6 +3427,7 @@ function normalizeAutomationSettings(data: AutomationSettingsInput): AutomationS
     triggers: data.triggers
       .map((trigger, index) => ({
         ...trigger,
+        character: trigger.character ?? null,
         priority: trigger.priority ?? index + 1,
         enabled: trigger.enabled ?? false,
         runWaitKind: trigger.runWaitKind ?? "immediate",
@@ -3493,7 +3538,7 @@ type AutomationCommandQueueItem = {
   resolve: (status: AutomationCommandStatus) => void;
 };
 
-class AutomationRuntime {
+export class AutomationRuntime {
   private settings: AutomationSettingsData;
   private readonly frames: AutomationRuntimeFrame[] = [];
   private readonly pendingTriggerIds = new Set<number>();
@@ -3503,6 +3548,7 @@ class AutomationRuntime {
   private readonly outputBuffers: Record<"screen" | "raw", string> = { screen: "", raw: "" };
   private readonly commandQueue: AutomationCommandQueueItem[] = [];
   private offensiveColor: string | null = null;
+  private activeCharacter: string | null = null;
   private lastCommandAt = 0;
   private sequence = 0;
   private pumping = false;
@@ -3530,17 +3576,19 @@ class AutomationRuntime {
   }
 
   updateSettings(settings: AutomationSettingsData) {
-    this.settings = settings;
-    this.pendingTriggerIds.forEach((id) => {
-      if (!settings.triggers.some((trigger) => trigger.id === id && trigger.enabled)) this.pendingTriggerIds.delete(id);
-    });
-    for (let index = this.frames.length - 1; index >= 0; index -= 1) {
-      const frame = this.frames[index];
-      const stillExists = frame.kind === "script"
-        ? settings.scripts.some((script) => script.id === frame.id)
-        : settings.triggers.some((trigger) => trigger.id === frame.id && trigger.enabled);
-      if (!stillExists) this.frames.splice(index, 1);
+    for (const trigger of settings.triggers) {
+      const previous = this.settings.triggers.find((item) => item.id === trigger.id);
+      if (previous && previous.character !== trigger.character) {
+        trigger.conditions.forEach((condition) => this.priorStateMatches.delete(`${trigger.id}:${condition.id}`));
+      }
     }
+    this.settings = settings;
+    const runningScript = this.frames.find((frame) => frame.kind === "script");
+    const script = settings.scripts.find((item) => item.id === runningScript?.id);
+    if (script && !matchesAutomationCharacter(script.character, this.activeCharacter)) {
+      this.disableScriptTriggers(script.id);
+    }
+    this.removeInvalidFrames();
     this.publishStatus();
     this.wake();
   }
@@ -3548,6 +3596,10 @@ class AutomationRuntime {
   startScript(scriptId: number) {
     const script = this.settings.scripts.find((item) => item.id === scriptId);
     if (!script) return;
+    if (!matchesAutomationCharacter(script.character, this.activeCharacter)) {
+      this.onError(`Script "${script.name}" is assigned to another character.`);
+      return;
+    }
     const runningScript = this.frames.find((frame) => frame.kind === "script");
     if (runningScript) this.disableScriptTriggers(runningScript.id);
     this.frames.length = 0;
@@ -3632,11 +3684,26 @@ class AutomationRuntime {
     this.observeOutput("raw", text);
   }
 
-  observeCharacter(character: CharacterState | undefined) {
-    if (!character) return;
+  observeCharacter(character: CharacterState | undefined, activeCharacter: string | null) {
+    if (this.activeCharacter !== activeCharacter) {
+      this.activeCharacter = activeCharacter;
+      this.priorStateMatches.clear();
+      this.offensiveColor = null;
+      const runningScript = this.frames.find((frame) => frame.kind === "script");
+      const script = this.settings.scripts.find((item) => item.id === runningScript?.id);
+      if (script && !matchesAutomationCharacter(script.character, activeCharacter)) {
+        this.disableScriptTriggers(script.id);
+      }
+      this.removeInvalidFrames();
+      this.publishStatus();
+    }
+    if (!character) {
+      this.wake();
+      return;
+    }
     this.offensiveColor = character.offensive_color?.toLowerCase() ?? null;
     for (const trigger of this.settings.triggers) {
-      if (!trigger.enabled) continue;
+      if (!trigger.enabled || !matchesAutomationCharacter(trigger.character, this.activeCharacter)) continue;
       for (const condition of trigger.conditions) {
         if (condition.kind !== "character-state") continue;
         const key = `${trigger.id}:${condition.id}`;
@@ -3749,7 +3816,7 @@ class AutomationRuntime {
       if (frame.waiting && this.isWaitComplete(frame.waiting)) frame.waiting.resolved = true;
     });
     for (const trigger of this.settings.triggers) {
-      if (!trigger.enabled) continue;
+      if (!trigger.enabled || !matchesAutomationCharacter(trigger.character, this.activeCharacter)) continue;
       for (const condition of trigger.conditions) {
         const relevantDirection = condition.kind === "screen-text" ? "screen"
           : condition.kind === "raw-text" ? "raw" : null;
@@ -3846,7 +3913,8 @@ class AutomationRuntime {
   private activatePendingTriggers() {
     const current = this.frames[this.frames.length - 1];
     const candidates = [...this.pendingTriggerIds]
-      .map((id) => this.settings.triggers.find((trigger) => trigger.id === id && trigger.enabled))
+      .map((id) => this.settings.triggers.find((trigger) => trigger.id === id && trigger.enabled
+        && matchesAutomationCharacter(trigger.character, this.activeCharacter)))
       .filter((trigger): trigger is AutomationTriggerPreview => trigger !== undefined)
       .sort((a, b) => a.priority - b.priority || a.id - b.id);
     const next = candidates.find((trigger) => !current
@@ -4081,9 +4149,14 @@ class AutomationRuntime {
       return;
     }
     if (parent?.kind === "script" && trigger.afterTrigger === "switch" && trigger.switchScriptId !== null) {
+      const nextScript = this.settings.scripts.find((script) => script.id === trigger.switchScriptId);
+      if (nextScript && !matchesAutomationCharacter(nextScript.character, this.activeCharacter)) {
+        this.onError(`Script "${nextScript.name}" is assigned to another character; the current script will resume.`);
+        this.frames.pop();
+        return;
+      }
       this.disableScriptTriggers(parent.id);
       this.frames.pop();
-      const nextScript = this.settings.scripts.find((script) => script.id === trigger.switchScriptId);
       if (nextScript) {
         this.frames[this.frames.length - 1] = this.createFrame("script", nextScript.id);
         this.enableScriptTriggers(nextScript.id);
@@ -4102,12 +4175,14 @@ class AutomationRuntime {
     for (let index = this.frames.length - 1; index >= 0; index -= 1) {
       const frame = this.frames[index];
       const valid = frame.kind === "script"
-        ? this.settings.scripts.some((script) => script.id === frame.id)
-        : this.settings.triggers.some((trigger) => trigger.id === frame.id && trigger.enabled);
+        ? this.settings.scripts.some((script) => script.id === frame.id && matchesAutomationCharacter(script.character, this.activeCharacter))
+        : this.settings.triggers.some((trigger) => trigger.id === frame.id && trigger.enabled
+          && matchesAutomationCharacter(trigger.character, this.activeCharacter));
       if (!valid) this.frames.splice(index, 1);
     }
     this.pendingTriggerIds.forEach((id) => {
-      if (!this.settings.triggers.some((trigger) => trigger.id === id && trigger.enabled)) this.pendingTriggerIds.delete(id);
+      if (!this.settings.triggers.some((trigger) => trigger.id === id && trigger.enabled
+        && matchesAutomationCharacter(trigger.character, this.activeCharacter))) this.pendingTriggerIds.delete(id);
     });
   }
 
@@ -4284,6 +4359,8 @@ function AutomationSettingsWindow() {
   const [initialSettings] = useState(loadAutomationSettings);
   const [settings, setSettings] = useState(initialSettings.data);
   const [saveError, setSaveError] = useState(initialSettings.error);
+  const [characterSnapshot, setCharacterSnapshot] = useState<ParserSnapshot | null>(null);
+  const [characterError, setCharacterError] = useState<string | null>(null);
   const [selectedScriptId, setSelectedScriptId] = useState(settings.scripts[0]?.id ?? 0);
   const [selectedTriggerId, setSelectedTriggerId] = useState(1);
   const [triggerToAddId, setTriggerToAddId] = useState("");
@@ -4292,6 +4369,52 @@ function AutomationSettingsWindow() {
   const selectedScript = settings.scripts.find((script) => script.id === selectedScriptId) ?? settings.scripts[0];
   const selectedTrigger = settings.triggers.find((trigger) => trigger.id === selectedTriggerId) ?? settings.triggers[0];
   const priorityOrderedTriggers = [...settings.triggers].sort((a, b) => a.priority - b.priority || a.id - b.id);
+  const characters = [...new Set([
+    ...(characterSnapshot?.characters.map((character) => character.name) ?? []),
+    ...(characterSnapshot?.active_character ? [characterSnapshot.active_character] : []),
+  ])].sort((a, b) => a.localeCompare(b));
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    let active = true;
+    let receivedUpdate = false;
+    let unlisten: (() => void) | undefined;
+    void listen<ParserSnapshot>("parser-snapshot", (event) => {
+      receivedUpdate = true;
+      if (active) {
+        setCharacterSnapshot(event.payload);
+        setCharacterError(null);
+      }
+    }).then((cleanup) => {
+      if (!active) {
+        cleanup();
+        return;
+      }
+      unlisten = cleanup;
+      void invoke<ParserSnapshot>("get_parser_snapshot").then((snapshot) => {
+        if (active && !receivedUpdate) setCharacterSnapshot(snapshot);
+      }).catch((error) => {
+        if (active) setCharacterError(`Could not load characters: ${String(error)}`);
+      });
+    }).catch((error) => {
+      if (active) setCharacterError(`Could not subscribe to character updates: ${String(error)}`);
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  function characterField(value: string | null, onChange: (character: string | null) => void, disabled = false) {
+    return <label className="automation-settings-field">
+      Character
+      <select value={value ?? ""} disabled={disabled} onChange={(event) => onChange(event.target.value || null)}>
+        <option value="">Any</option>
+        {value && !characters.includes(value) && <option value={value}>{value}</option>}
+        {characters.map((name) => <option key={name} value={name}>{name}</option>)}
+      </select>
+    </label>;
+  }
 
   useEffect(() => {
     try {
@@ -4354,6 +4477,7 @@ function AutomationSettingsWindow() {
     const trigger: AutomationTriggerPreview = {
       id,
       name: `New trigger ${id}`,
+      character: null,
       priority: Math.max(0, ...settings.triggers.map((trigger) => trigger.priority)) + 1,
       enabled: false,
       runWaitKind: "immediate",
@@ -4462,6 +4586,7 @@ function AutomationSettingsWindow() {
         const script = {
           ...imported,
           id,
+          character: imported.character ?? null,
           enabledTriggerIds: imported.enabledTriggerIds.filter((triggerId) => validTriggerIds.has(triggerId)),
           disableTriggerOnStopIds: (imported.disableTriggerOnStopIds ?? imported.enabledTriggerIds)
             .filter((triggerId) => validTriggerIds.has(triggerId)),
@@ -4475,6 +4600,7 @@ function AutomationSettingsWindow() {
         const trigger: AutomationTriggerPreview = {
           ...imported,
           id,
+          character: imported.character ?? null,
           priority: Math.max(0, ...settings.triggers.map((trigger) => trigger.priority)) + 1,
           enabled: imported.enabled ?? false,
           runWaitKind: imported.runWaitKind ?? "immediate",
@@ -4560,6 +4686,7 @@ function AutomationSettingsWindow() {
     const script: AutomationScriptPreview = {
       id,
       name: "",
+      character: null,
       steps: [{ id: 1, action: "", waitKind: "busy", waitValue: "" }],
       enabledTriggerIds: [],
       disableTriggerOnStopIds: [],
@@ -4599,6 +4726,7 @@ function AutomationSettingsWindow() {
         <button type="button" className={tab === "triggers" ? "parser-tab-active" : ""} onClick={() => setTab("triggers")}>Triggers</button>
       </nav>
       <div className="automation-settings-content">
+        {characterError && <p role="alert" className="automation-settings-help">{characterError}</p>}
         {tab === "scripts" ? (
           <>
             <div className="automation-settings-title">
@@ -4635,6 +4763,8 @@ function AutomationSettingsWindow() {
                 onChange={(event) => updateSelectedScript((script) => ({ ...script, name: event.target.value }))}
               />
             </label>
+            {characterField(selectedScript?.character ?? null,
+              (character) => updateSelectedScript((script) => ({ ...script, character })), !selectedScript)}
             <h3>Script Actions</h3>
             {selectedScript ? (
               <>
@@ -4786,6 +4916,8 @@ function AutomationSettingsWindow() {
                     onChange={(event) => updateSelectedTrigger((trigger) => ({ ...trigger, name: event.target.value }))}
                   />
                 </label>
+                {characterField(selectedTrigger.character,
+                  (character) => updateSelectedTrigger((trigger) => ({ ...trigger, character })))}
                 <div className="automation-settings-field automation-trigger-status-field">
                   <span>Status</span>
                   <button

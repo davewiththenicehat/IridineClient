@@ -122,6 +122,17 @@ triggers can be imported from and exported to JSON. The default folders are
 `Documents/Iridine Client/Automation/Scripts` and
 `C:\Users\David\Documents\Iridine Client\Automation\Triggers`; settings autosave
 in the browser.
+Each script and trigger can be assigned to a known character or to **Any**;
+existing and newly created items default to **Any**. The Automation sidebar's
+separate character selectors show that character's items plus **Any** items and
+follow the active character when it changes. Character-specific scripts and
+triggers only run for their assigned active character. A running
+character-specific script or trigger stops if the active character changes;
+enabled triggers remain eligible for their character unless the stopped script
+is configured to disable them.
+Script-trigger assignments and trigger script switches still obey those
+character restrictions. Imported and exported JSON includes the assignment;
+older files without one apply to **Any**.
 Each script's trigger assignments include a setting to disable that trigger
 when the script is stopped. Starting a script enables its assigned triggers;
 stopping it disables only those configured to be disabled. Enabled triggers

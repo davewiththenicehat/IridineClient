@@ -193,6 +193,7 @@ min-height: 0; }
 .automation-group { display: flex; flex-direction: column; gap: 7px; }
 .automation-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
 .automation-section-heading h3 { margin: 0; color: #d8b37d; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+.automation-character-select { min-width: 0; flex: 1; border: 1px solid #405052; border-radius: 3px; background: #171d1e; color: #d9e3df; padding: 3px; font: inherit; font-size: 10px; }
 .automation-edit-button { border: 1px solid #405052; border-radius: 3px; background: #202829; color: #a9c2bb; padding: 3px 7px; cursor: pointer; font: inherit; font-size: 9px; text-transform: uppercase; }
 .automation-edit-button:hover { border-color: #6b9991; color: #fff; }
 .automation-card { border: 1px solid #374548; border-radius: 4px; background: #1b2224; padding: 8px; }
@@ -205,6 +206,7 @@ min-height: 0; }
 .automation-script-controls { display: flex; align-items: center; gap: 9px; margin-top: 7px; }
 .automation-state-button { min-width: 52px; border: 1px solid #52615f; border-radius: 3px; background: #303a3c; color: #d9e3df; padding: 4px 8px; cursor: pointer; font: inherit; font-size: 9px; font-weight: 700; text-transform: uppercase; }
 .automation-state-button:hover { border-color: #829794; background: #3b4849; color: #fff; }
+.automation-state-button:disabled { cursor: not-allowed; opacity: .5; }
 .automation-running-step { color: #a9c2bb; font-size: 9px; }
 .automation-state-running { border-color: #367052; background: #14281d; color: #80d59d; }
 .automation-state-start { border-color: #75464a; background: #2a191b; color: #e89a9e; }
