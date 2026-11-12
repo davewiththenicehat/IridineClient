@@ -1837,9 +1837,17 @@ function ClientApp() {
         "--menu-font-size": `${menuFontSize}px`,
       } as CSSProperties}
       onPointerDownCapture={(event) => {
-        if ((event.target as HTMLElement).closest("button, [role='button']")) {
+        if (event.target instanceof Element && event.target.closest("button, [role='button']")) {
           event.preventDefault();
         }
+      }}
+      onClick={(event) => {
+        if (event.detail === 0 || !document.hasFocus() || !(event.target instanceof Element)) return;
+        const label = event.target.closest("label");
+        const target = label?.control ?? event.target;
+        if (target.closest("select, textarea, [contenteditable]:not([contenteditable='false'])")) return;
+        if (target instanceof HTMLInputElement && !["checkbox", "radio", "button", "submit", "reset"].includes(target.type)) return;
+        commandInputRef.current?.focus({ preventScroll: true });
       }}
     >
       <header className="top-bar">
