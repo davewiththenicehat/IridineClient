@@ -1,6 +1,9 @@
 # IridineClient
 Web client for the game, The Eternal City
 
+Ideas and research for a future persistent mapper are in
+[Iridine Map](./IridineMapReadme.md).
+
 ## Connection
 
 Use **Connection → Verify Connection Status** to refresh the displayed
