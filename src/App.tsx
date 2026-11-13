@@ -1187,7 +1187,7 @@ function ClientApp() {
     const quick = parseQuickDescription(quickDescriptionBufferRef.current + filtered.visibleText);
     quickDescriptionBufferRef.current = quick.pending;
     if (quick.description) {
-      roomTerrainTrackerRef.current.remember(quick.description, Date.now());
+      roomTerrainTrackerRef.current.remember(quick.description);
     }
 
     lastMapSkootKindRef.current = filtered.lastKind;
@@ -1215,7 +1215,7 @@ function ClientApp() {
     if (roomsChanged) {
       const rooms = parseMapRooms(latestRoomSkootRef.current);
       const newMessage = filtered.mapEvents.some((event) => event.kind === "room" && !event.append);
-      const terrains = roomTerrainTrackerRef.current.apply(rooms, newMessage, Date.now());
+      const terrains = roomTerrainTrackerRef.current.apply(rooms, newMessage);
       setMapRoomData({ rooms, terrains });
     }
     if (exitsChanged || suppressMapExitsRef.current) setMapExits(parseMapExits(latestExitSkootRef.current));

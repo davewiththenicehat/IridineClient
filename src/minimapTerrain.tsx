@@ -42,22 +42,23 @@ function cleanRoomName(raw: string) {
 }
 
 const directionMarkerPattern = /\bto the (northeast|northwest|southeast|southwest|north|south|east|west)\b/g;
-const arrivalPattern = /\b(?:You arrive at|You are at)\s+(.{1,200}?)\.\s+You are facing\s+\w+\./gi;
+const arrivalStartPattern = /\bYou arrive at\s/gi;
+const arrivalPattern = /^You arrive at\s+(.{1,200}?)\.\s+(?:(?!\bYou (?:arrive|are) at\b).){0,1800}?\bYou are facing\s+\w+\./i;
 
 // Parses "You arrive at X. You are facing east. You see a Y to the north, ..." from game text.
 // `pending` is the unparsed tail to prepend to the next chunk when the description may be split.
 export function parseQuickDescription(text: string): { description: QuickDescription | null; pending: string } {
   const plain = toPlainText(text);
-  let last: RegExpExecArray | null = null;
-  for (const match of plain.matchAll(arrivalPattern)) last = match;
-  if (!last) {
-    const start = plain.search(/\b(?:You arrive at|You are at)\s/);
-    return { description: null, pending: start >= 0 ? plain.slice(start, start + 2000) : "" };
-  }
+  let start = -1;
+  for (const match of plain.matchAll(arrivalStartPattern)) start = match.index;
+  if (start < 0) return { description: null, pending: "" };
+  const arrival = plain.slice(start, start + 2000);
+  const match = arrivalPattern.exec(arrival);
+  if (!match) return { description: null, pending: arrival };
 
-  const rest = plain.slice(last.index + last[0].length);
+  const rest = arrival.slice(match[0].length);
   if (/^\s*You see\s/.test(rest) && !/^\s*You see\s.+?\.(?:\s|$)/.test(rest)) {
-    return { description: null, pending: plain.slice(last.index, last.index + 2000) };
+    return { description: null, pending: arrival };
   }
 
   const neighbors: Partial<Record<MapDirection, string>> = {};
@@ -73,7 +74,7 @@ export function parseQuickDescription(text: string): { description: QuickDescrip
       previousEnd = marker.index + marker[0].length;
     }
   }
-  return { description: { current: cleanRoomName(last[1]), neighbors }, pending: "" };
+  return { description: { current: cleanRoomName(match[1]), neighbors }, pending: "" };
 }
 
 type RoomBox = { x: number; y: number; size: number; color: string };
@@ -225,18 +226,15 @@ export function assignRoomTerrain(rooms: RoomBox[], description: QuickDescriptio
 }
 
 export class RoomTerrainTracker {
-  private pending: { description: QuickDescription; receivedAt: number } | null = null;
+  private latest: QuickDescription | null = null;
   private active: QuickDescription | null = null;
 
-  remember(description: QuickDescription, now: number) {
-    this.pending = { description, receivedAt: now };
+  remember(description: QuickDescription) {
+    this.latest = description;
   }
 
-  apply(rooms: RoomBox[], newMessage: boolean, now: number): (Terrain | null)[] {
-    if (newMessage) {
-      this.active = this.pending && now - this.pending.receivedAt <= 1500 ? this.pending.description : null;
-      this.pending = null;
-    }
+  apply(rooms: RoomBox[], newMessage: boolean): (Terrain | null)[] {
+    if (newMessage) this.active = this.latest;
     return assignRoomTerrain(rooms, this.active);
   }
 }

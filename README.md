@@ -62,9 +62,11 @@ Notes for future maintainers and AI runs. The code is `filterServerText` and
 - A new `SKOOT 6` with no `SKOOT 10` in the same batch clears the stored
   exits, so a room without exits does not show the previous room's exits.
   An all-hidden `SKOOT 7` also suppresses and clears exits.
-- Quick descriptions are cached for the next `SKOOT 6` room list and consumed
-  once. A description alone does not recolor the current map; split room-list
-  fragments continue to use the description associated with that list.
+- The latest `You arrive at` description is retained for `SKOOT 6` room lists,
+  including refreshes after opening containers. A description alone does not
+  recolor the current map; split room-list fragments continue to use the
+  description associated with that list. Ordinary `You are at` looks do not
+  replace the arrival description.
 - Editing `src/App.tsx` from PowerShell with `Set-Content` corrupts its
   non-ASCII characters (icons, curly quotes). Use the editor tools or write
   UTF-8 without a BOM.
