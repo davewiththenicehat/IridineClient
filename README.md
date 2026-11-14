@@ -20,6 +20,9 @@ bar; Communications remains 3px smaller and Current Events 4px smaller than
 the main transcript. Font settings are saved in the browser. Defaults preserve
 the original appearance: Consolas, 16px for the transcript, and 14px for menus.
 
+When reading earlier transcript output, click the **Current Events** header to
+dismiss its preview. Scrolling up again brings the preview back.
+
 Clicking around the main window returns keyboard focus to the command bar.
 Text fields and selectors keep focus when you use them; separate windows retain
 their own keyboard focus.

@@ -1042,6 +1042,7 @@ function ClientApp() {
     { id: 2, timestamp_ms: Date.now(), kind: "system", text: "Auto-connecting..." },
   ]);
   const [transcriptAtBottom, setTranscriptAtBottom] = useState(true);
+  const [currentEventsDismissed, setCurrentEventsDismissed] = useState(false);
   const [communicationLines, setCommunicationLines] = useState<string[]>([]);
   const [communicationHeight, setCommunicationHeight] = useState(() => {
     const stored = Number(localStorage.getItem("iridine.communicationHeight"));
@@ -1406,6 +1407,16 @@ function ClientApp() {
     transcriptScrollTopRef.current = container.scrollTop;
   }, [lines]);
 
+  useLayoutEffect(() => {
+    if (!currentEventsDismissed) return;
+    const container = textWindowRef.current;
+    if (!container) return;
+    transcriptScrollTopRef.current = container.scrollTop;
+    const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight <= 4;
+    transcriptAtBottomRef.current = atBottom;
+    setTranscriptAtBottom(atBottom);
+  }, [currentEventsDismissed]);
+
   useEffect(() => () => {
     if (momentumHideTimeoutRef.current !== null) {
       window.clearTimeout(momentumHideTimeoutRef.current);
@@ -1416,7 +1427,7 @@ function ClientApp() {
     if (!transcriptAtBottom && currentEventsRef.current) {
       currentEventsRef.current.scrollTop = currentEventsRef.current.scrollHeight;
     }
-  }, [lines, transcriptAtBottom]);
+  }, [lines, transcriptAtBottom, currentEventsDismissed]);
 
   useEffect(() => {
     communicationBottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -2065,9 +2076,17 @@ function ClientApp() {
           <section
             className="text-window"
             ref={textWindowRef}
+            onWheel={(event) => {
+              if (event.deltaY < 0 && !transcriptAtBottomRef.current) {
+                setCurrentEventsDismissed(false);
+              }
+            }}
             onScroll={(event) => {
               const container = event.currentTarget;
               const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight <= 4;
+              if (container.scrollTop < transcriptScrollTopRef.current) {
+                setCurrentEventsDismissed(false);
+              }
               transcriptScrollTopRef.current = container.scrollTop;
               if (transcriptAtBottomRef.current !== atBottom) {
                 transcriptAtBottomRef.current = atBottom;
@@ -2079,9 +2098,21 @@ function ClientApp() {
               <OutputLineView key={line.id} line={line} displayTimestamps={displayTimestamps} />
             ))}
           </section>
-          {!transcriptAtBottom && (
+          {!transcriptAtBottom && !currentEventsDismissed && (
             <section className="current-events-panel" aria-label="Current Events">
-              <div className="current-events-header">Current Events</div>
+              <button
+                type="button"
+                className="current-events-header"
+                onClick={() => setCurrentEventsDismissed(true)}
+                aria-label="Dismiss Current Events preview"
+                title="Dismiss until scrolling up"
+              >
+                <span className="current-events-dismiss-icon" aria-hidden="true">⌄</span>
+                <span className="current-events-title">Current Events</span>
+                <span className="current-events-dismiss-icon" aria-hidden="true">⌄</span>
+                <span aria-hidden="true" />
+                <span className="current-events-dismiss-icon" aria-hidden="true">⌄</span>
+              </button>
               <div className="current-events-content" ref={currentEventsRef}>
                 {lines.slice(-10).map((line) => (
                   <OutputLineView key={line.id} line={line} displayTimestamps={displayTimestamps} />

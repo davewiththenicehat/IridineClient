@@ -129,14 +129,39 @@ body {
 }
 
 .current-events-header {
+  display: grid;
   flex: 0 0 auto;
+  align-items: center;
+  grid-template-columns: 24px minmax(0, 1fr) 24px minmax(0, 1fr) 24px;
+  border: 0;
   border-bottom: 1px solid #30383b;
   padding: 5px 12px;
+  background: transparent;
   color: #a9c2bb;
+  cursor: pointer;
+  font-family: inherit;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: .06em;
+  text-align: left;
   text-transform: uppercase;
+}
+
+.current-events-dismiss-icon {
+  font-size: 22px;
+  line-height: 1;
+  text-align: center;
+}
+
+.current-events-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.current-events-header:hover {
+  background: #2a4443;
+  color: #fff;
 }
 
 .current-events-content {
