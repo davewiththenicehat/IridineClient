@@ -397,12 +397,37 @@ struct AuditEvent {
 }
 
 fn log_directory() -> std::path::PathBuf {
-    std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
-        .join("Documents")
-        .join("Iridine Client")
-        .join("Logs")
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+            .join("Documents")
+            .join("Iridine Client")
+            .join("Logs")
+    }
+    
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+            .join(".local")
+            .join("share")
+            .join("iridine-client")
+            .join("logs")
+    }
+    
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+            .join("Library")
+            .join("Application Support")
+            .join("Iridine Client")
+            .join("Logs")
+    }
 }
 
 static RAW_LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
@@ -832,14 +857,43 @@ struct LoggingSettings {
 }
 
 fn default_logging_settings() -> LoggingSettings {
-    let root = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\David".to_string());
-    LoggingSettings {
-        raw_enabled: false,
-        screen_enabled: false,
-        raw_timestamps: false,
-        screen_timestamps: false,
-        raw_folder: format!("{}\\Documents\\Iridine Client\\Logs\\Raw", root),
-        screen_folder: format!("{}\\Documents\\Iridine Client\\Logs\\Screen", root),
+    #[cfg(target_os = "windows")]
+    {
+        let root = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\David".to_string());
+        LoggingSettings {
+            raw_enabled: false,
+            screen_enabled: false,
+            raw_timestamps: false,
+            screen_timestamps: false,
+            raw_folder: format!("{}\\Documents\\Iridine Client\\Logs\\Raw", root),
+            screen_folder: format!("{}\\Documents\\Iridine Client\\Logs\\Screen", root),
+        }
+    }
+    
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+        LoggingSettings {
+            raw_enabled: false,
+            screen_enabled: false,
+            raw_timestamps: false,
+            screen_timestamps: false,
+            raw_folder: format!("{}/.local/share/iridine-client/logs/raw", home),
+            screen_folder: format!("{}/.local/share/iridine-client/logs/screen", home),
+        }
+    }
+    
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/Users/guest".to_string());
+        LoggingSettings {
+            raw_enabled: false,
+            screen_enabled: false,
+            raw_timestamps: false,
+            screen_timestamps: false,
+            raw_folder: format!("{}/Library/Application Support/Iridine Client/Logs/Raw", home),
+            screen_folder: format!("{}/Library/Application Support/Iridine Client/Logs/Screen", home),
+        }
     }
 }
 
@@ -4690,6 +4744,30 @@ pub fn run() {
             parser: Arc::new(Mutex::new(ParserState::default())),
         })
         .setup(|app| {
+            // Initialize log directories on first run
+            let log_dir = log_directory();
+            if let Err(e) = fs::create_dir_all(&log_dir) {
+                eprintln!("Warning: Could not create log directory {}: {}", log_dir.display(), e);
+            }
+            
+            // Try to load logging settings to create configured directories
+            if let Ok(json) = fs::read_to_string(log_dir.join("logging-settings.json")) {
+                if let Ok(settings) = serde_json::from_str::<LoggingSettings>(&json) {
+                    let _ = fs::create_dir_all(&settings.raw_folder);
+                    let _ = fs::create_dir_all(&settings.screen_folder);
+                } else {
+                    // Create default directories if settings file is invalid
+                    let defaults = default_logging_settings();
+                    let _ = fs::create_dir_all(&defaults.raw_folder);
+                    let _ = fs::create_dir_all(&defaults.screen_folder);
+                }
+            } else {
+                // Create default directories if no settings file exists
+                let defaults = default_logging_settings();
+                let _ = fs::create_dir_all(&defaults.raw_folder);
+                let _ = fs::create_dir_all(&defaults.screen_folder);
+            }
+            
             if let Ok(directory) = app_data_directory(app.handle()) {
                 if let Err(error) = compact_action_history_files(&directory) {
                     eprintln!("Action history compaction failed: {}", error);

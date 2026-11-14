@@ -55,7 +55,12 @@ npm install
 echo "Step 6: Updating Rust..."
 rustup update
 
-# Step 7: Verify installation
+# Step 7: Create application data directories
+echo "Step 7: Creating application data directories..."
+mkdir -p "$HOME/.local/share/iridine-client/logs/raw"
+mkdir -p "$HOME/.local/share/iridine-client/logs/screen"
+
+# Step 8: Verify installation
 echo ""
 echo "=== Verifying Installation ==="
 echo "Node.js: $(node --version)"
@@ -65,6 +70,9 @@ echo "Cargo: $(cargo --version)"
 
 echo ""
 echo "=== Setup Complete! ==="
+echo ""
+echo "Application data directories created at:"
+echo "  $HOME/.local/share/iridine-client/logs/"
 echo ""
 echo "To build the application:"
 echo "  npm run build"

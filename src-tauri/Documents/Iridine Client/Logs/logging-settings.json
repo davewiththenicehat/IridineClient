@@ -3,6 +3,6 @@
   "screen_enabled": false,
   "raw_timestamps": false,
   "screen_timestamps": false,
-  "raw_folder": "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Raw",
-  "screen_folder": "C:\\Users\\David\\Documents\\Iridine Client\\Logs\\Screen"
+  "raw_folder": "/home/dave/.local/share/iridine-client/logs/raw",
+  "screen_folder": "/home/dave/.local/share/iridine-client/logs/screen"
 }
