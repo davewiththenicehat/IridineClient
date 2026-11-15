@@ -4719,6 +4719,74 @@ async fn parse_logs_to_action_history(
 // ============================================================================
 
 #[tauri::command]
+async fn sync_generate_auth_url(client_id: String) -> Result<String, String> {
+    let redirect_uri = "http://localhost:9000/auth/callback";
+    Ok(sync::generate_oauth_auth_url(&client_id, redirect_uri))
+}
+
+#[tauri::command]
+async fn sync_exchange_code(
+    client_id: String,
+    client_secret: String,
+    code: String,
+    app: AppHandle,
+) -> Result<(), String> {
+    let data_dir = app_data_directory(&app)?;
+    let redirect_uri = "http://localhost:9000/auth/callback";
+    
+    let token = sync::exchange_code_for_token(&client_id, &client_secret, &code, redirect_uri)
+        .await?;
+    
+    sync::save_token(&data_dir, &token)?;
+    Ok(())
+}
+
+#[tauri::command]
+async fn sync_setup_folders(app: AppHandle) -> Result<String, String> {
+    let data_dir = app_data_directory(&app)?;
+    let token = sync::load_token(&data_dir)?;
+    
+    // Get or create root folder
+    let root_folder_id = sync::get_or_create_iridine_folder(&token.access_token)
+        .await?;
+    
+    // Get or create device folder
+    let device_name = sync::get_computer_name();
+    let device_folder_id = sync::get_or_create_device_folder(
+        &token.access_token,
+        &root_folder_id,
+        &device_name,
+    )
+    .await?;
+    
+    // Update metadata with folder IDs
+    let mut metadata = sync::load_metadata(&data_dir)?;
+    metadata.google_drive_folder_id = Some(device_folder_id.clone());
+    sync::save_metadata(&data_dir, &metadata)?;
+    
+    Ok(device_folder_id)
+}
+
+#[tauri::command]
+async fn sync_list_remote_files(app: AppHandle) -> Result<Vec<sync::DriveFile>, String> {
+    let data_dir = app_data_directory(&app)?;
+    let token = sync::load_token(&data_dir)?;
+    let metadata = sync::load_metadata(&data_dir)?;
+    
+    let folder_id = metadata
+        .google_drive_folder_id
+        .ok_or("Device folder not configured")?;
+    
+    sync::list_drive_files(&token.access_token, &folder_id, None)
+        .await
+}
+
+#[tauri::command]
+async fn sync_get_device_name() -> Result<String, String> {
+    Ok(sync::get_computer_name())
+}
+
+#[tauri::command]
 async fn get_sync_device_name() -> Result<String, String> {
     Ok(sync::get_computer_name())
 }
@@ -4866,6 +4934,11 @@ pub fn run() {
             reconnect_to_game,
             disconnect_from_game,
             get_connection_status,
+            sync_generate_auth_url,
+            sync_exchange_code,
+            sync_setup_folders,
+            sync_list_remote_files,
+            sync_get_device_name,
             get_sync_device_name,
             get_sync_metadata,
             upload_sync_profile,
