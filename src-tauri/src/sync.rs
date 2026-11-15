@@ -514,6 +514,50 @@ pub async fn get_or_create_device_folder(
         .to_string())
 }
 
+fn drive_upload_body(
+    file_name: &str,
+    parent_folder_id: &str,
+    file_data: &[u8],
+) -> Result<(String, Vec<u8>), String> {
+    let metadata = serde_json::to_vec(&serde_json::json!({
+        "name": file_name,
+        "parents": [parent_folder_id],
+        "mimeType": "application/octet-stream"
+    }))
+    .map_err(|e| format!("Failed to serialize upload metadata: {e}"))?;
+
+    let boundary = (0u64..)
+        .map(|index| format!("iridine-client-upload-{index}"))
+        .find(|candidate| {
+            let bytes = candidate.as_bytes();
+            !metadata.windows(bytes.len()).any(|window| window == bytes)
+                && !file_data.windows(bytes.len()).any(|window| window == bytes)
+        })
+        .ok_or("Could not generate an upload boundary")?;
+
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n")
+            .as_bytes(),
+    );
+    body.extend_from_slice(&metadata);
+    body.extend_from_slice(
+        format!("\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(file_data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    Ok((boundary, body))
+}
+
+async fn parse_drive_upload_response(response: reqwest::Response) -> Result<String, String> {
+    let data = parse_drive_json_response(response, "upload").await?;
+    data["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("Google Drive upload response did not contain an ID: {data}"))
+}
+
 /// Upload a file to Google Drive
 pub async fn upload_file_to_drive(
     access_token: &str,
@@ -526,35 +570,21 @@ pub async fn upload_file_to_drive(
 
     let client = reqwest::Client::new();
 
-    // Create multipart form
-    let part_metadata = serde_json::json!({
-        "name": file_name,
-        "parents": [parent_folder_id],
-        "mimeType": "application/octet-stream"
-    });
-
-    let form = reqwest::multipart::Form::new()
-        .text("metadata", part_metadata.to_string())
-        .part("file", reqwest::multipart::Part::bytes(file_data)
-            .file_name(file_name.to_string()));
+    let (boundary, body) = drive_upload_body(file_name, parent_folder_id, &file_data)?;
 
     let response = client
         .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
         .bearer_auth(access_token)
-        .multipart(form)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/related; boundary={boundary}"),
+        )
+        .body(body)
         .send()
         .await
         .map_err(|e| format!("Failed to upload file: {}", e))?;
 
-    let data: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse upload response: {}", e))?;
-
-    Ok(data["id"]
-        .as_str()
-        .ok_or("No file ID in response")?
-        .to_string())
+    parse_drive_upload_response(response).await
 }
 
 /// List files in a Google Drive folder
@@ -946,5 +976,63 @@ mod tests {
     fn test_delta_filename() {
         let delta = create_delta_filename("combat-offensive.jsonl", "2026-11-14-2250");
         assert_eq!(delta, "combat-offensive.delta.2026-11-14-2250.jsonl");
+    }
+
+    #[test]
+    fn drive_upload_body_contains_metadata_and_unmodified_file() {
+        let file = b"binary \x00\r\n--iridine-client-upload-0\r\n\xff";
+        let (boundary, body) = drive_upload_body("a\"b.zip", "parent", file).unwrap();
+        assert_eq!(boundary, "iridine-client-upload-1");
+        let header =
+            format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n");
+        let separator =
+            format!("\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\n\r\n");
+        let ending = format!("\r\n--{boundary}--\r\n");
+        let mut expected = header.into_bytes();
+        expected.extend_from_slice(
+            br#"{"mimeType":"application/octet-stream","name":"a\"b.zip","parents":["parent"]}"#,
+        );
+        expected.extend_from_slice(separator.as_bytes());
+        expected.extend_from_slice(file);
+        expected.extend_from_slice(ending.as_bytes());
+        assert_eq!(body, expected);
+    }
+
+    #[tokio::test]
+    async fn drive_upload_response_reports_errors_and_requires_an_id() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn response(status: u16, body: &'static str) -> reqwest::Response {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 1024];
+                stream.read(&mut request).await.unwrap();
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            });
+            reqwest::get(format!("http://{address}")).await.unwrap()
+        }
+
+        assert_eq!(
+            parse_drive_upload_response(response(200, r#"{"id":"file-123"}"#).await)
+                .await
+                .unwrap(),
+            "file-123"
+        );
+        let error =
+            parse_drive_upload_response(response(403, r#"{"error":{"message":"Access denied"}}"#).await)
+                .await
+                .unwrap_err();
+        assert!(error.contains("403"));
+        assert!(error.contains("Access denied"));
+        assert!(parse_drive_upload_response(response(200, "{}").await)
+            .await
+            .unwrap_err()
+            .contains("did not contain an ID"));
     }
 }
