@@ -383,6 +383,26 @@ pub struct DriveFile {
     pub size: u64,
 }
 
+async fn parse_drive_json_response(
+    response: reqwest::Response,
+    operation: &str,
+) -> Result<serde_json::Value, String> {
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("Failed to read Google Drive {operation} response: {e}"))?;
+
+    if !status.is_success() {
+        return Err(format!(
+            "Google Drive {operation} failed (HTTP {status}): {body}"
+        ));
+    }
+
+    serde_json::from_str(&body)
+        .map_err(|e| format!("Failed to parse Google Drive {operation} response: {e}"))
+}
+
 /// Find or create the IridineClient root folder on Google Drive
 pub async fn get_or_create_iridine_folder(
     access_token: &str,
@@ -403,10 +423,7 @@ pub async fn get_or_create_iridine_folder(
         .await
         .map_err(|e| format!("Failed to search for folder: {}", e))?;
 
-    let data: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse search response: {}", e))?;
+    let data = parse_drive_json_response(response, "folder search").await?;
 
     // If folder exists, return its ID
     if let Some(files) = data["files"].as_array() {
@@ -431,14 +448,11 @@ pub async fn get_or_create_iridine_folder(
         .await
         .map_err(|e| format!("Failed to create folder: {}", e))?;
 
-    let data: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse create response: {}", e))?;
+    let data = parse_drive_json_response(response, "folder creation").await?;
 
     Ok(data["id"]
         .as_str()
-        .ok_or("No folder ID in response")?
+        .ok_or_else(|| format!("Google Drive folder creation response did not contain an ID: {data}"))?
         .to_string())
 }
 
@@ -467,10 +481,7 @@ pub async fn get_or_create_device_folder(
         .await
         .map_err(|e| format!("Failed to search for device folder: {}", e))?;
 
-    let data: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse device search response: {}", e))?;
+    let data = parse_drive_json_response(response, "device-folder search").await?;
 
     if let Some(files) = data["files"].as_array() {
         if !files.is_empty() {
@@ -495,14 +506,11 @@ pub async fn get_or_create_device_folder(
         .await
         .map_err(|e| format!("Failed to create device folder: {}", e))?;
 
-    let data: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse device create response: {}", e))?;
+    let data = parse_drive_json_response(response, "device-folder creation").await?;
 
     Ok(data["id"]
         .as_str()
-        .ok_or("No device folder ID in response")?
+        .ok_or_else(|| format!("Google Drive device-folder creation response did not contain an ID: {data}"))?
         .to_string())
 }
 

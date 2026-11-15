@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 type DriveFile = {
   id: string;
@@ -27,6 +28,8 @@ export const SyncUIComponent = () => {
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [authCode, setAuthCode] = useState("");
+  const [authStarted, setAuthStarted] = useState(false);
+  const [tokenExchanged, setTokenExchanged] = useState(false);
 
   // Load metadata on mount
   useEffect(() => {
@@ -65,8 +68,12 @@ export const SyncUIComponent = () => {
       setSyncStatus("Generating authorization URL...");
       const authUrl = await invoke<string>("sync_generate_auth_url", { clientId });
 
-      // Open browser for user to authorize
-      window.open(authUrl, "_blank");
+      if ("__TAURI_INTERNALS__" in window) {
+        await openUrl(authUrl);
+      } else {
+        window.open(authUrl, "_blank", "noopener,noreferrer");
+      }
+      setAuthStarted(true);
       setSyncStatus("Please authorize in your browser, then enter the code below");
     } catch (error) {
       setSyncStatus(`Error: ${error}`);
@@ -75,13 +82,17 @@ export const SyncUIComponent = () => {
 
   const completeAuth = async () => {
     try {
-      if (!authCode.trim()) {
+      if (!tokenExchanged && !authCode.trim()) {
         setSyncStatus("Error: Authorization code required");
         return;
       }
 
-      setSyncStatus("Exchanging authorization code...");
-      await invoke("sync_exchange_code", { clientId, clientSecret, code: authCode });
+      setIsSyncing(true);
+      if (!tokenExchanged) {
+        setSyncStatus("Exchanging authorization code...");
+        await invoke("sync_exchange_code", { clientId, clientSecret, code: authCode.trim() });
+        setTokenExchanged(true);
+      }
 
       setSyncStatus("Setting up folders...");
       await invoke("sync_setup_folders");
@@ -93,6 +104,8 @@ export const SyncUIComponent = () => {
       setIsAuthenticated(true);
     } catch (error) {
       setSyncStatus(`Error: ${error}`);
+    } finally {
+      setIsSyncing(false);
     }
   };
 
@@ -193,13 +206,26 @@ export const SyncUIComponent = () => {
 
       {/* Authentication Dialog */}
       {showAuthDialog && !isAuthenticated && (
-        <div className="modal-overlay" onClick={() => setShowAuthDialog(false)}>
+        <div
+          className="modal-overlay"
+          onClick={() => {
+            setShowAuthDialog(false);
+            setAuthStarted(false);
+            setAuthCode("");
+            setTokenExchanged(false);
+          }}
+        >
           <div className="modal-content" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <h3>Setup Cross-Device Sync</h3>
               <button
                 className="modal-close"
-                onClick={() => setShowAuthDialog(false)}
+                onClick={() => {
+                  setShowAuthDialog(false);
+                  setAuthStarted(false);
+                  setAuthCode("");
+                  setTokenExchanged(false);
+                }}
               >
                 ✕
               </button>
@@ -232,8 +258,13 @@ export const SyncUIComponent = () => {
                 />
               </div>
 
-              {authCode ? (
+              {authStarted && !tokenExchanged && (
                 <>
+                  <p>
+                    After approving access, copy the value of <code>code</code> from the browser address bar.
+                    The browser may show “localhost refused to connect”; that is expected with this manual
+                    callback step. Copy only the code value, not the full URL, and do not share it.
+                  </p>
                   <div className="form-group">
                     <label>Authorization Code:</label>
                     <input
@@ -244,15 +275,20 @@ export const SyncUIComponent = () => {
                       className="form-input"
                     />
                   </div>
-                  <button
-                    className="button-primary"
-                    onClick={completeAuth}
-                    disabled={!authCode.trim() || isSyncing}
-                  >
+                  <button className="button-primary" onClick={completeAuth} disabled={!authCode.trim() || isSyncing}>
                     {isSyncing ? "Completing..." : "Complete Authorization"}
                   </button>
                 </>
-              ) : (
+              )}
+              {tokenExchanged && (
+                <>
+                  <p>Your Google authorization was received. Drive folder setup did not finish.</p>
+                  <button className="button-primary" onClick={completeAuth} disabled={isSyncing}>
+                    {isSyncing ? "Setting up..." : "Retry Drive Setup"}
+                  </button>
+                </>
+              )}
+              {!authStarted && (
                 <button
                   className="button-primary"
                   onClick={startAuth}
@@ -260,6 +296,11 @@ export const SyncUIComponent = () => {
                 >
                   {isSyncing ? "Opening browser..." : "Open Google Authorization"}
                 </button>
+              )}
+              {syncStatus !== "Ready" && (
+                <p className="sync-status-message" role="status" aria-live="polite">
+                  {syncStatus}
+                </p>
               )}
             </div>
           </div>
