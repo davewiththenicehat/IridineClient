@@ -1,5 +1,6 @@
 use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,8 @@ pub struct SyncMetadata {
     pub last_sync_time: String,
     pub last_synced_delta: Option<String>,
     pub last_synced_record_id: u64,
+    #[serde(default)]
+    pub last_synced_line_counts: BTreeMap<String, usize>,
     pub google_drive_folder_id: Option<String>,
 }
 
@@ -24,6 +27,7 @@ impl Default for SyncMetadata {
             last_sync_time: Local::now().to_rfc3339(),
             last_synced_delta: None,
             last_synced_record_id: 0,
+            last_synced_line_counts: BTreeMap::new(),
             google_drive_folder_id: None,
         }
     }
@@ -381,6 +385,20 @@ pub struct DriveFile {
     pub name: String,
     pub modified_time: String,
     pub size: u64,
+    #[serde(default)]
+    pub md5_checksum: Option<String>,
+}
+
+#[derive(Clone, Serialize, Debug)]
+pub struct SyncUploadProgress {
+    pub current: usize,
+    pub total: usize,
+    pub file_name: String,
+    pub uploading: bool,
+}
+
+fn settings_need_upload(local_checksum: &str, remote_settings: Option<&DriveFile>) -> bool {
+    remote_settings.and_then(|file| file.md5_checksum.as_deref()) != Some(local_checksum)
 }
 
 async fn parse_drive_json_response(
@@ -516,15 +534,18 @@ pub async fn get_or_create_device_folder(
 
 fn drive_upload_body(
     file_name: &str,
-    parent_folder_id: &str,
+    parent_folder_id: Option<&str>,
     file_data: &[u8],
 ) -> Result<(String, Vec<u8>), String> {
-    let metadata = serde_json::to_vec(&serde_json::json!({
+    let mut file_metadata = serde_json::json!({
         "name": file_name,
-        "parents": [parent_folder_id],
         "mimeType": "application/octet-stream"
-    }))
-    .map_err(|e| format!("Failed to serialize upload metadata: {e}"))?;
+    });
+    if let Some(parent_folder_id) = parent_folder_id {
+        file_metadata["parents"] = serde_json::json!([parent_folder_id]);
+    }
+    let metadata = serde_json::to_vec(&file_metadata)
+        .map_err(|e| format!("Failed to serialize upload metadata: {e}"))?;
 
     let boundary = (0u64..)
         .map(|index| format!("iridine-client-upload-{index}"))
@@ -564,16 +585,30 @@ pub async fn upload_file_to_drive(
     file_path: &Path,
     parent_folder_id: &str,
     file_name: &str,
+    existing_file_id: Option<&str>,
 ) -> Result<String, String> {
     let file_data = fs::read(file_path)
         .map_err(|e| format!("Failed to read file: {}", e))?;
 
     let client = reqwest::Client::new();
 
-    let (boundary, body) = drive_upload_body(file_name, parent_folder_id, &file_data)?;
-
-    let response = client
-        .post("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id")
+    let (boundary, body) = drive_upload_body(
+        file_name,
+        existing_file_id.is_none().then_some(parent_folder_id),
+        &file_data,
+    )?;
+    let url = match existing_file_id {
+        Some(file_id) => format!(
+            "https://www.googleapis.com/upload/drive/v3/files/{}?uploadType=multipart&fields=id",
+            urlencoding::encode(file_id)
+        ),
+        None => "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id".to_string(),
+    };
+    let request = match existing_file_id {
+        Some(_) => client.patch(url),
+        None => client.post(url),
+    };
+    let response = request
         .bearer_auth(access_token)
         .header(
             reqwest::header::CONTENT_TYPE,
@@ -598,31 +633,37 @@ pub async fn list_drive_files(
     let query = format!("'{}' in parents and trashed=false", folder_id);
 
     let search_url = format!(
-        "https://www.googleapis.com/drive/v3/files?q={}&spaces=drive&fields=files(id,name,modifiedTime,size)",
+        "https://www.googleapis.com/drive/v3/files?q={}&spaces=drive&fields=files(id,name,modifiedTime,size,md5Checksum)",
         urlencoding::encode(&query)
     );
 
-    let response = client
-        .get(&search_url)
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to list files: {}", e))?;
-
-    let data: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse list response: {}", e))?;
-
     let mut files = Vec::new();
-    if let Some(file_list) = data["files"].as_array() {
-        for file in file_list {
-            files.push(DriveFile {
-                id: file["id"].as_str().unwrap_or("").to_string(),
-                name: file["name"].as_str().unwrap_or("").to_string(),
-                modified_time: file["modifiedTime"].as_str().unwrap_or("").to_string(),
-                size: file["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
-            });
+    let mut page_token: Option<String> = None;
+    loop {
+        let mut request = client.get(&search_url).bearer_auth(access_token);
+        if let Some(token) = &page_token {
+            request = request.query(&[("pageToken", token)]);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("Failed to list files: {}", e))?;
+        let data = parse_drive_json_response(response, "file list").await?;
+
+        if let Some(file_list) = data["files"].as_array() {
+            for file in file_list {
+                files.push(DriveFile {
+                    id: file["id"].as_str().unwrap_or("").to_string(),
+                    name: file["name"].as_str().unwrap_or("").to_string(),
+                    modified_time: file["modifiedTime"].as_str().unwrap_or("").to_string(),
+                    size: file["size"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0),
+                    md5_checksum: file["md5Checksum"].as_str().map(str::to_string),
+                });
+            }
+        }
+        page_token = data["nextPageToken"].as_str().map(str::to_string);
+        if page_token.is_none() {
+            break;
         }
     }
 
@@ -658,6 +699,7 @@ pub async fn download_file_from_drive(
 /// Create a zip archive of configuration files
 pub fn create_config_zip(
     data_dir: &Path,
+    log_dir: &Path,
     output_path: &Path,
 ) -> Result<(), String> {
     use zip::ZipWriter;
@@ -669,7 +711,7 @@ pub fn create_config_zip(
     let options = zip::write::FileOptions::default();
 
     // Add settings file if it exists
-    let settings_path = data_dir.join("logging-settings.json");
+    let settings_path = log_dir.join("logging-settings.json");
     if settings_path.exists() {
         let content = fs::read(&settings_path)
             .map_err(|e| format!("Failed to read settings: {}", e))?;
@@ -753,7 +795,10 @@ pub fn create_delta_file(
 pub async fn perform_full_sync(
     access_token: &str,
     data_dir: &Path,
+    log_dir: &Path,
+    raw_log_dir: &Path,
     device_folder_id: &str,
+    mut on_progress: impl FnMut(SyncUploadProgress),
 ) -> Result<SyncMetadata, String> {
     let mut metadata = load_metadata(data_dir)?;
     let timestamp = chrono::Local::now().format("%Y-%m-%d-%H%M%S").to_string();
@@ -763,23 +808,34 @@ pub async fn perform_full_sync(
 
     // 1. Upload config zip
     let config_zip = temp_dir.join("settings.zip");
-    create_config_zip(data_dir, &config_zip)?;
-    if config_zip.exists() {
-        let zip_size = fs::metadata(&config_zip)
-            .map_err(|e| e.to_string())?
-            .len();
-        if zip_size > 0 {
-            upload_file_to_drive(
-                access_token,
-                &config_zip,
-                device_folder_id,
-                &format!("settings-{}.zip", timestamp),
-            )
-            .await?;
+    create_config_zip(data_dir, log_dir, &config_zip)?;
+    let remote_files = list_drive_files(access_token, device_folder_id, None).await?;
+    let mut uploads: Vec<(PathBuf, String, Option<String>)> = Vec::new();
+    let has_config_files = log_dir.join("logging-settings.json").is_file()
+        || data_dir.join("automation.json").is_file();
+    if has_config_files {
+        let settings_checksum = format!(
+            "{:x}",
+            md5::compute(fs::read(&config_zip).map_err(|e| e.to_string())?)
+        );
+        let existing_settings = remote_files
+            .iter()
+            .find(|file| file.name == "settings.zip")
+            .or_else(|| {
+                remote_files
+                    .iter()
+                    .find(|file| file.name.starts_with("settings-") && file.name.ends_with(".zip"))
+            });
+        if settings_need_upload(&settings_checksum, existing_settings) {
+            uploads.push((
+                config_zip.clone(),
+                "settings.zip".to_string(),
+                existing_settings.map(|file| file.id.clone()),
+            ));
         }
     }
 
-    // 2. Upload JSONL deltas
+    // 2. Stage JSONL deltas using per-file line counts.
     let jsonl_files = vec![
         "combat-offensive.jsonl",
         "combat-defensive.jsonl",
@@ -788,7 +844,7 @@ pub async fn perform_full_sync(
         "audit-history.jsonl",
     ];
 
-    let mut max_synced_id = metadata.last_synced_record_id;
+    let mut next_line_counts = metadata.last_synced_line_counts.clone();
 
     for filename in &jsonl_files {
         let jsonl_path = data_dir.join(filename);
@@ -796,45 +852,27 @@ pub async fn perform_full_sync(
             continue;
         }
 
-        let (delta_records, new_max_id) =
-            extract_delta_records(&jsonl_path, metadata.last_synced_record_id)?;
+        let previous_count = metadata.last_synced_line_counts.get(*filename).copied().unwrap_or(0);
+        let (delta_records, current_count) = extract_delta_records_since_line(&jsonl_path, previous_count)?;
+        next_line_counts.insert((*filename).to_string(), current_count);
 
         if !delta_records.is_empty() {
-            let delta_filename = format!(
-                "{}.delta.{}",
-                filename.replace(".jsonl", ""),
-                timestamp
-            );
+            let delta_filename = format!("{}.delta.{}.jsonl", filename.trim_end_matches(".jsonl"), timestamp);
             let delta_path = temp_dir.join(&delta_filename);
             create_delta_file(&delta_path, &delta_records)?;
-
-            upload_file_to_drive(
-                access_token,
-                &delta_path,
-                device_folder_id,
-                &delta_filename,
-            )
-            .await?;
-
-            max_synced_id = max_synced_id.max(new_max_id);
+            uploads.push((delta_path, delta_filename, None));
         }
     }
 
-    // 3. Upload log files (immutable, only new ones)
-    let raw_log_dir = data_dir.parent()
-        .ok_or("Failed to get parent directory")?
-        .join("logs")
-        .join("raw");
-    
+    // 3. Upload raw logs that are not already in Drive.
     if raw_log_dir.exists() {
-        let remote_files = list_drive_files(access_token, device_folder_id, None)
-            .await?;
         let remote_log_names: std::collections::HashSet<String> = remote_files
             .iter()
             .map(|f| f.name.clone())
             .collect();
 
-        for entry in fs::read_dir(&raw_log_dir)
+        let mut raw_logs = Vec::new();
+        for entry in fs::read_dir(raw_log_dir)
             .map_err(|e| format!("Failed to read log directory: {}", e))?
         {
             let entry = entry.map_err(|e| e.to_string())?;
@@ -843,23 +881,50 @@ pub async fn perform_full_sync(
                 if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
                     if filename.starts_with("Iridine_RawLog_") && filename.ends_with(".log") {
                         if !remote_log_names.contains(filename) {
-                            upload_file_to_drive(
-                                access_token,
-                                &path,
-                                device_folder_id,
-                                filename,
-                            )
-            .await?;
+                            let file_name = filename.to_string();
+                            raw_logs.push((path, file_name, None));
                         }
                     }
                 }
             }
         }
+        raw_logs.sort_by(|a, b| a.1.cmp(&b.1));
+        uploads.extend(raw_logs);
     }
 
-    // 4. Update metadata
+    let total = uploads.len();
+    on_progress(SyncUploadProgress {
+        current: 0,
+        total,
+        file_name: String::new(),
+        uploading: false,
+    });
+    for (index, (path, file_name, existing_file_id)) in uploads.into_iter().enumerate() {
+        on_progress(SyncUploadProgress {
+            current: index,
+            total,
+            file_name: file_name.clone(),
+            uploading: true,
+        });
+        upload_file_to_drive(
+            access_token,
+            &path,
+            device_folder_id,
+            &file_name,
+            existing_file_id.as_deref(),
+        )
+        .await?;
+        on_progress(SyncUploadProgress {
+            current: index + 1,
+            total,
+            file_name,
+            uploading: false,
+        });
+    }
+
+    // 4. Update metadata after every upload succeeds.
     metadata.last_sync_time = chrono::Local::now().to_rfc3339();
-    metadata.last_synced_record_id = max_synced_id;
+    metadata.last_synced_line_counts = next_line_counts;
     metadata.last_synced_delta = Some(format!("sync-{}", timestamp));
     save_metadata(data_dir, &metadata)?;
 
@@ -869,10 +934,24 @@ pub async fn perform_full_sync(
     Ok(metadata)
 }
 
+fn extract_delta_records_since_line(
+    jsonl_path: &Path,
+    last_synced_line: usize,
+) -> Result<(Vec<String>, usize), String> {
+    let content = match fs::read_to_string(jsonl_path) {
+        Ok(content) => content,
+        Err(error) => return Err(format!("Failed to read JSONL: {error}")),
+    };
+    let lines: Vec<&str> = content.lines().filter(|line| !line.trim().is_empty()).collect();
+    let start = if last_synced_line > lines.len() { 0 } else { last_synced_line };
+    Ok((lines[start..].iter().map(|line| (*line).to_string()).collect(), lines.len()))
+}
+
 /// Download and merge remote deltas
 pub async fn download_and_merge_deltas(
     access_token: &str,
     data_dir: &Path,
+    log_dir: &Path,
     device_folder_id: &str,
     _remote_metadata: &SyncMetadata,
 ) -> Result<(), String> {
@@ -888,9 +967,9 @@ pub async fn download_and_merge_deltas(
 
     // Download and merge JSONL deltas
     for file in &remote_files {
-        if file.name.ends_with(".delta.jsonl") {
-            let base_name = file.name.replace(".delta.", ".");
-            let local_jsonl = data_dir.join(&base_name);
+        if file.name.contains(".delta.") && file.name.ends_with(".jsonl") {
+            let Some((base_name, _)) = file.name.split_once(".delta.") else { continue };
+            let local_jsonl = data_dir.join(format!("{base_name}.jsonl"));
 
             // Download delta
             let delta_temp = temp_dir.join(&file.name);
@@ -914,7 +993,7 @@ pub async fn download_and_merge_deltas(
                 .await?;
 
             // Extract zip contents
-            extract_config_zip(&zip_temp, data_dir)?;
+            extract_config_zip(&zip_temp, data_dir, log_dir)?;
         }
     }
 
@@ -925,7 +1004,7 @@ pub async fn download_and_merge_deltas(
 }
 
 /// Extract config files from a zip archive
-pub fn extract_config_zip(zip_path: &Path, data_dir: &Path) -> Result<(), String> {
+pub fn extract_config_zip(zip_path: &Path, data_dir: &Path, log_dir: &Path) -> Result<(), String> {
     use zip::ZipArchive;
 
     let file = fs::File::open(zip_path)
@@ -939,7 +1018,11 @@ pub fn extract_config_zip(zip_path: &Path, data_dir: &Path) -> Result<(), String
             .by_index(i)
             .map_err(|e| format!("Failed to read zip entry: {}", e))?;
 
-        let output_path = data_dir.join(file.name());
+        let output_path = if file.name() == "logging-settings.json" {
+            log_dir.join(file.name())
+        } else {
+            data_dir.join(file.name())
+        };
 
         if file.is_dir() {
             fs::create_dir_all(&output_path)
@@ -979,9 +1062,72 @@ mod tests {
     }
 
     #[test]
+    fn jsonl_deltas_use_per_file_line_offsets_and_reset_after_truncation() {
+        let directory = std::env::temp_dir().join(format!(
+            "iridine-sync-lines-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("actions.jsonl");
+        fs::write(&path, "{\"id\":\"action-a\"}\n{\"id\":\"action-b\"}\n").unwrap();
+
+        assert_eq!(
+            extract_delta_records_since_line(&path, 1).unwrap(),
+            (vec![r#"{"id":"action-b"}"#.to_string()], 2)
+        );
+        fs::write(&path, "{\"id\":\"action-new\"}\n").unwrap();
+        assert_eq!(
+            extract_delta_records_since_line(&path, 2).unwrap(),
+            (vec![r#"{"id":"action-new"}"#.to_string()], 1)
+        );
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn config_archive_reads_settings_from_log_directory() {
+        let directory = std::env::temp_dir().join(format!(
+            "iridine-sync-settings-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let data_dir = directory.join("data");
+        let log_dir = directory.join("Logs");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&log_dir).unwrap();
+        fs::write(log_dir.join("logging-settings.json"), "{\"raw_enabled\":true}").unwrap();
+        let archive_path = directory.join("settings.zip");
+
+        create_config_zip(&data_dir, &log_dir, &archive_path).unwrap();
+
+        let mut archive = zip::ZipArchive::new(fs::File::open(&archive_path).unwrap()).unwrap();
+        let mut settings = String::new();
+        use std::io::Read;
+        archive.by_name("logging-settings.json").unwrap().read_to_string(&mut settings).unwrap();
+        assert_eq!(settings, "{\"raw_enabled\":true}");
+
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn unchanged_settings_are_not_scheduled_for_upload() {
+        let remote = DriveFile {
+            id: "settings-id".to_string(),
+            name: "settings.zip".to_string(),
+            modified_time: String::new(),
+            size: 12,
+            md5_checksum: Some("same".to_string()),
+        };
+        assert!(!settings_need_upload("same", Some(&remote)));
+        assert!(settings_need_upload("changed", Some(&remote)));
+        assert!(settings_need_upload("same", None));
+    }
+
+    #[test]
     fn drive_upload_body_contains_metadata_and_unmodified_file() {
         let file = b"binary \x00\r\n--iridine-client-upload-0\r\n\xff";
-        let (boundary, body) = drive_upload_body("a\"b.zip", "parent", file).unwrap();
+        let (boundary, body) = drive_upload_body("a\"b.zip", Some("parent"), file).unwrap();
         assert_eq!(boundary, "iridine-client-upload-1");
         let header =
             format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n");

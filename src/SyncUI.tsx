@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 
 type DriveFile = {
@@ -17,6 +18,13 @@ type SyncMetadata = {
   google_drive_folder_id: string | null;
 };
 
+type SyncUploadProgress = {
+  current: number;
+  total: number;
+  file_name: string;
+  uploading: boolean;
+};
+
 export const SyncUIComponent = () => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [metadata, setMetadata] = useState<SyncMetadata | null>(null);
@@ -25,6 +33,7 @@ export const SyncUIComponent = () => {
   const [remoteFiles, setRemoteFiles] = useState<DriveFile[]>([]);
   const [syncStatus, setSyncStatus] = useState<string>("Ready");
   const [isSyncing, setIsSyncing] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<SyncUploadProgress | null>(null);
   const [clientId, setClientId] = useState("");
   const [clientSecret, setClientSecret] = useState("");
   const [authCode, setAuthCode] = useState("");
@@ -34,6 +43,24 @@ export const SyncUIComponent = () => {
   // Load metadata on mount
   useEffect(() => {
     loadMetadata();
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    void listen<SyncUploadProgress>("sync-upload-progress", (event) => {
+      if (active) setUploadProgress(event.payload);
+    }).then((cleanup) => {
+      if (!active) cleanup();
+      else unlisten = cleanup;
+    }).catch((error) => {
+      console.error("Could not listen for sync upload progress:", error);
+      if (active) setSyncStatus(`Could not listen for upload progress: ${String(error)}`);
+    });
+    return () => {
+      active = false;
+      unlisten?.();
+    };
   }, []);
 
   // Auto-sync every 60 seconds
@@ -134,6 +161,7 @@ export const SyncUIComponent = () => {
 
     try {
       setIsSyncing(true);
+      setUploadProgress(null);
       setSyncStatus("Uploading changes...");
       const newMetadata = await invoke<SyncMetadata>("sync_perform_upload");
       setMetadata(newMetadata);
@@ -203,6 +231,22 @@ export const SyncUIComponent = () => {
 
       {/* Status message */}
       <div className="sync-status-message">{syncStatus}</div>
+      {isSyncing && uploadProgress && (
+        <div className="sync-upload-progress" role="status" aria-live="polite">
+          <progress
+            max={Math.max(uploadProgress.total, 1)}
+            value={uploadProgress.current}
+            aria-label="Upload progress"
+          />
+          <span>
+            {uploadProgress.total === 0
+              ? "Nothing new to upload"
+              : uploadProgress.uploading
+                ? `Uploading ${uploadProgress.file_name} · ${uploadProgress.current} of ${uploadProgress.total} complete`
+                : `Uploaded ${uploadProgress.current} of ${uploadProgress.total}${uploadProgress.file_name ? ` · ${uploadProgress.file_name}` : ""}`}
+          </span>
+        </div>
+      )}
 
       {/* Authentication Dialog */}
       {showAuthDialog && !isAuthenticated && (

@@ -4802,12 +4802,29 @@ async fn sync_perform_upload(app: AppHandle) -> Result<sync::SyncMetadata, Strin
     let data_dir = app_data_directory(&app)?;
     let token = sync::load_token(&data_dir)?;
     let metadata = sync::load_metadata(&data_dir)?;
+    let settings = logging_settings()
+        .lock()
+        .map_err(|_| "Could not read logging settings for sync.".to_string())?
+        .clone();
     
     let device_folder_id = metadata
         .google_drive_folder_id
         .ok_or("Device folder not configured")?;
     
-    sync::perform_full_sync(&token.access_token, &data_dir, &device_folder_id)
+    let log_dir = log_directory();
+    let raw_log_dir = std::path::PathBuf::from(settings.raw_folder);
+    sync::perform_full_sync(
+        &token.access_token,
+        &data_dir,
+        &log_dir,
+        &raw_log_dir,
+        &device_folder_id,
+        |progress| {
+            if let Err(error) = app.emit("sync-upload-progress", progress) {
+                eprintln!("Could not report sync upload progress: {error}");
+            }
+        },
+    )
         .await
 }
 
@@ -4823,7 +4840,13 @@ async fn sync_perform_download(app: AppHandle) -> Result<(), String> {
         .ok_or("Device folder not configured")?
         .clone();
     
-    sync::download_and_merge_deltas(&token.access_token, &data_dir, &device_folder_id, &metadata)
+    sync::download_and_merge_deltas(
+        &token.access_token,
+        &data_dir,
+        &log_directory(),
+        &device_folder_id,
+        &metadata,
+    )
         .await
 }
 
