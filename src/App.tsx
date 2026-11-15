@@ -6,7 +6,9 @@ import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plug
 import { MiniMapTerrainDefs, MiniMapTerrainOverlay, RoomTerrainTracker, parseQuickDescription, type Terrain } from "./minimapTerrain";
 import { matchesAutomationCharacter } from "./automationCharacter";
 import { calculateSkillStatistics, skillSets, type SkillStatistic, type SuccessComparison } from "./skillStatistics";
+import { SyncUI } from "./SyncUI";
 import "./App.css";
+import "./SyncUI.css";
 
 type ReplayProgress = {
   fileIndex: number;
@@ -2257,6 +2259,8 @@ function ClientApp() {
           </div>
         </section>
       )}
+
+      <SyncUI />
     </main>
   );
 }
