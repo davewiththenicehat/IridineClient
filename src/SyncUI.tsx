@@ -16,7 +16,7 @@ type SyncMetadata = {
   google_drive_folder_id: string | null;
 };
 
-export const SyncUI = () => {
+export const SyncUIComponent = () => {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [metadata, setMetadata] = useState<SyncMetadata | null>(null);
   const [showAuthDialog, setShowAuthDialog] = useState(false);
@@ -327,6 +327,21 @@ export const SyncUI = () => {
           {isSyncing ? "⟳" : "⬆"} Upload
         </button>
       )}
+    </div>
+  );
+};
+
+// For backward compatibility and inline use
+export const SyncUI = SyncUIComponent;
+
+// For window mode
+export const SyncWindow = () => {
+  return (
+    <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column" }}>
+      <style>{`
+        body { margin: 0; padding: 0; }
+      `}</style>
+      <SyncUIComponent />
     </div>
   );
 };

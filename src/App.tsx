@@ -6,7 +6,7 @@ import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plug
 import { MiniMapTerrainDefs, MiniMapTerrainOverlay, RoomTerrainTracker, parseQuickDescription, type Terrain } from "./minimapTerrain";
 import { matchesAutomationCharacter } from "./automationCharacter";
 import { calculateSkillStatistics, skillSets, type SkillStatistic, type SuccessComparison } from "./skillStatistics";
-import { SyncUI } from "./SyncUI";
+import { SyncWindow } from "./SyncUI";
 import "./App.css";
 import "./SyncUI.css";
 
@@ -1983,6 +1983,9 @@ function ClientApp() {
                   <button type="button" className="dropdown-action" onClick={() => { setLogSettings("raw"); setOpenMenu(null); }}>
                     Raw Text Logging
                   </button>
+                  <button type="button" className="dropdown-action" onClick={() => { openSyncWindow(); setOpenMenu(null); }}>
+                    Cross-Device Sync
+                  </button>
                   <div className="dropdown-section">
                     <div className="menu-info">Developer</div>
                     <button type="button" className="dropdown-action" disabled={replayRunning} onClick={() => void parseLogsToActionHistory()}>
@@ -2259,8 +2262,6 @@ function ClientApp() {
           </div>
         </section>
       )}
-
-      <SyncUI />
     </main>
   );
 }
@@ -5298,6 +5299,32 @@ function openParserStateWindow() {
   }).catch((error) => console.error("Could not open parser state window", error));
 }
 
+function openSyncWindow() {
+  if (!("__TAURI_INTERNALS__" in window)) {
+    window.open("?window=cross-device-sync", "iridine-cross-device-sync", "width=700,height=800,resizable=yes");
+    return;
+  }
+
+  void WebviewWindow.getByLabel("cross-device-sync").then((existing) => {
+    if (existing) {
+      void existing.show();
+      void existing.setFocus();
+      return;
+    }
+
+    const syncWindow = new WebviewWindow("cross-device-sync", {
+      title: "Cross-Device Sync",
+      url: "/index.html?window=cross-device-sync",
+      width: 700,
+      height: 800,
+      minWidth: 500,
+      minHeight: 600,
+      resizable: true,
+    });
+    syncWindow.once("tauri://error", (event) => console.error("Cross-device sync window error", event));
+  }).catch((error) => console.error("Could not open cross-device sync window", error));
+}
+
 function mergeParserEvents(first: ParserEvent[], second: ParserEvent[]) {
   const entries = new Map<string, ParserEvent>();
   for (const event of [...first, ...second]) entries.set(event.id, event);
@@ -5527,6 +5554,9 @@ function App() {
   }
   if (windowType === "automation-settings") {
     return <AutomationSettingsWindow />;
+  }
+  if (windowType === "cross-device-sync") {
+    return <SyncWindow />;
   }
   return <ClientApp />;
 }
