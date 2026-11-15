@@ -17,6 +17,8 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 
+mod sync;
+
 thread_local! {
     // Set only by the log replay thread so parser code sees log time instead of wall-clock time.
     static CLOCK_OVERRIDE_MS: std::cell::Cell<Option<i64>> = const { std::cell::Cell::new(None) };
@@ -4712,6 +4714,49 @@ async fn parse_logs_to_action_history(
     Ok(result)
 }
 
+// ============================================================================
+// Cross-Device Sync Commands
+// ============================================================================
+
+#[tauri::command]
+async fn get_sync_device_name() -> Result<String, String> {
+    Ok(sync::get_computer_name())
+}
+
+#[tauri::command]
+async fn get_sync_metadata(app: AppHandle) -> Result<sync::SyncMetadata, String> {
+    let data_dir = app_data_directory(&app)?;
+    sync::load_metadata(&data_dir)
+}
+
+#[tauri::command]
+async fn upload_sync_profile(app: AppHandle) -> Result<String, String> {
+    let data_dir = app_data_directory(&app)?;
+    
+    // Load current metadata
+    let mut metadata = sync::load_metadata(&data_dir)?;
+    metadata.last_sync_time = chrono::Local::now().to_rfc3339();
+    
+    // Save updated metadata
+    sync::save_metadata(&data_dir, &metadata)?;
+    
+    let timestamp = chrono::Local::now().format("%Y-%m-%d-%H%M").to_string();
+    let profile_name = format!("{}-{}", metadata.device_name, timestamp);
+    
+    Ok(profile_name)
+}
+
+#[tauri::command]
+async fn check_cloud_updates(app: AppHandle) -> Result<Vec<String>, String> {
+    let data_dir = app_data_directory(&app)?;
+    let metadata = sync::load_metadata(&data_dir)?;
+    
+    // Placeholder: In real implementation, this would check Google Drive
+    // For now, return empty list (no updates)
+    eprintln!("Checking for cloud updates for device: {}", metadata.device_name);
+    Ok(Vec::new())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -4768,6 +4813,11 @@ pub fn run() {
                 let _ = fs::create_dir_all(&defaults.screen_folder);
             }
             
+            // Initialize Cross-Device Sync
+            if let Ok(data_dir) = app_data_directory(app.handle()) {
+                sync::start_sync_thread(data_dir.clone(), log_dir.clone());
+            }
+            
             if let Ok(directory) = app_data_directory(app.handle()) {
                 if let Err(error) = compact_action_history_files(&directory) {
                     eprintln!("Action history compaction failed: {}", error);
@@ -4816,6 +4866,10 @@ pub fn run() {
             reconnect_to_game,
             disconnect_from_game,
             get_connection_status,
+            get_sync_device_name,
+            get_sync_metadata,
+            upload_sync_profile,
+            check_cloud_updates,
             send_command,
             save_logging_settings,
             get_logging_settings,
