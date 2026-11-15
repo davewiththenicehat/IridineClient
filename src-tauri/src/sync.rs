@@ -617,6 +617,312 @@ pub async fn download_file_from_drive(
         .map_err(|e| format!("Failed to write file: {}", e))
 }
 
+/// Create a zip archive of configuration files
+pub fn create_config_zip(
+    data_dir: &Path,
+    output_path: &Path,
+) -> Result<(), String> {
+    use zip::ZipWriter;
+
+    let zip_file = fs::File::create(output_path)
+        .map_err(|e| format!("Failed to create zip file: {}", e))?;
+
+    let mut zip = ZipWriter::new(zip_file);
+    let options = zip::write::FileOptions::default();
+
+    // Add settings file if it exists
+    let settings_path = data_dir.join("logging-settings.json");
+    if settings_path.exists() {
+        let content = fs::read(&settings_path)
+            .map_err(|e| format!("Failed to read settings: {}", e))?;
+        zip.start_file("logging-settings.json", options)
+            .map_err(|e| format!("Failed to add settings to zip: {}", e))?;
+        zip.write_all(&content)
+            .map_err(|e| format!("Failed to write settings to zip: {}", e))?;
+    }
+
+    // Add automations file if it exists
+    let automation_path = data_dir.join("automation.json");
+    if automation_path.exists() {
+        let content = fs::read(&automation_path)
+            .map_err(|e| format!("Failed to read automations: {}", e))?;
+        zip.start_file("automation.json", options)
+            .map_err(|e| format!("Failed to add automations to zip: {}", e))?;
+        zip.write_all(&content)
+            .map_err(|e| format!("Failed to write automations to zip: {}", e))?;
+    }
+
+    zip.finish()
+        .map_err(|e| format!("Failed to finalize zip: {}", e))?;
+
+    Ok(())
+}
+
+/// Extract delta records from a JSONL file since last sync
+pub fn extract_delta_records(
+    jsonl_path: &Path,
+    last_synced_id: u64,
+) -> Result<(Vec<String>, u64), String> {
+    if !jsonl_path.exists() {
+        return Ok((Vec::new(), last_synced_id));
+    }
+
+    let content = fs::read_to_string(jsonl_path)
+        .map_err(|e| format!("Failed to read JSONL: {}", e))?;
+
+    let mut new_records = Vec::new();
+    let mut max_id = last_synced_id;
+
+    for line in content.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        if let Ok(record) = serde_json::from_str::<serde_json::Value>(line) {
+            let record_id: u64 = record
+                .get("id")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+
+            if record_id > last_synced_id {
+                new_records.push(line.to_string());
+                max_id = max_id.max(record_id);
+            }
+        }
+    }
+
+    Ok((new_records, max_id))
+}
+
+/// Create and save a delta file
+pub fn create_delta_file(
+    output_path: &Path,
+    records: &[String],
+) -> Result<(), String> {
+    let mut file = fs::File::create(output_path)
+        .map_err(|e| format!("Failed to create delta file: {}", e))?;
+
+    for record in records {
+        writeln!(file, "{}", record)
+            .map_err(|e| format!("Failed to write delta record: {}", e))?;
+    }
+
+    Ok(())
+}
+
+/// Perform a full sync: detect changes and upload
+pub async fn perform_full_sync(
+    access_token: &str,
+    data_dir: &Path,
+    device_folder_id: &str,
+) -> Result<SyncMetadata, String> {
+    let mut metadata = load_metadata(data_dir)?;
+    let timestamp = chrono::Local::now().format("%Y-%m-%d-%H%M%S").to_string();
+    let temp_dir = std::env::temp_dir().join(format!("iridine-sync-{}", timestamp));
+    fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Failed to create temp dir: {}", e))?;
+
+    // 1. Upload config zip
+    let config_zip = temp_dir.join("settings.zip");
+    create_config_zip(data_dir, &config_zip)?;
+    if config_zip.exists() {
+        let zip_size = fs::metadata(&config_zip)
+            .map_err(|e| e.to_string())?
+            .len();
+        if zip_size > 0 {
+            upload_file_to_drive(
+                access_token,
+                &config_zip,
+                device_folder_id,
+                &format!("settings-{}.zip", timestamp),
+            )
+            .await?;
+        }
+    }
+
+    // 2. Upload JSONL deltas
+    let jsonl_files = vec![
+        "combat-offensive.jsonl",
+        "combat-defensive.jsonl",
+        "noncombat.jsonl",
+        "action-history.jsonl",
+        "audit-history.jsonl",
+    ];
+
+    let mut max_synced_id = metadata.last_synced_record_id;
+
+    for filename in &jsonl_files {
+        let jsonl_path = data_dir.join(filename);
+        if !jsonl_path.exists() {
+            continue;
+        }
+
+        let (delta_records, new_max_id) =
+            extract_delta_records(&jsonl_path, metadata.last_synced_record_id)?;
+
+        if !delta_records.is_empty() {
+            let delta_filename = format!(
+                "{}.delta.{}",
+                filename.replace(".jsonl", ""),
+                timestamp
+            );
+            let delta_path = temp_dir.join(&delta_filename);
+            create_delta_file(&delta_path, &delta_records)?;
+
+            upload_file_to_drive(
+                access_token,
+                &delta_path,
+                device_folder_id,
+                &delta_filename,
+            )
+            .await?;
+
+            max_synced_id = max_synced_id.max(new_max_id);
+        }
+    }
+
+    // 3. Upload log files (immutable, only new ones)
+    let raw_log_dir = data_dir.parent()
+        .ok_or("Failed to get parent directory")?
+        .join("logs")
+        .join("raw");
+    
+    if raw_log_dir.exists() {
+        let remote_files = list_drive_files(access_token, device_folder_id, None)
+            .await?;
+        let remote_log_names: std::collections::HashSet<String> = remote_files
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+
+        for entry in fs::read_dir(&raw_log_dir)
+            .map_err(|e| format!("Failed to read log directory: {}", e))?
+        {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if path.is_file() {
+                if let Some(filename) = path.file_name().and_then(|n| n.to_str()) {
+                    if filename.starts_with("Iridine_RawLog_") && filename.ends_with(".log") {
+                        if !remote_log_names.contains(filename) {
+                            upload_file_to_drive(
+                                access_token,
+                                &path,
+                                device_folder_id,
+                                filename,
+                            )
+            .await?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Update metadata
+    metadata.last_sync_time = chrono::Local::now().to_rfc3339();
+    metadata.last_synced_record_id = max_synced_id;
+    metadata.last_synced_delta = Some(format!("sync-{}", timestamp));
+    save_metadata(data_dir, &metadata)?;
+
+    // 5. Cleanup temp directory
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    Ok(metadata)
+}
+
+/// Download and merge remote deltas
+pub async fn download_and_merge_deltas(
+    access_token: &str,
+    data_dir: &Path,
+    device_folder_id: &str,
+    _remote_metadata: &SyncMetadata,
+) -> Result<(), String> {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "iridine-download-{}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    ));
+    fs::create_dir_all(&temp_dir)
+        .map_err(|e| format!("Failed to create temp dir: {}", e))?;
+
+    let remote_files = list_drive_files(access_token, device_folder_id, None)
+        .await?;
+
+    // Download and merge JSONL deltas
+    for file in &remote_files {
+        if file.name.ends_with(".delta.jsonl") {
+            let base_name = file.name.replace(".delta.", ".");
+            let local_jsonl = data_dir.join(&base_name);
+
+            // Download delta
+            let delta_temp = temp_dir.join(&file.name);
+            download_file_from_drive(access_token, &file.id, &delta_temp)
+                .await?;
+
+            // Read delta content
+            let delta_content = fs::read_to_string(&delta_temp)
+                .map_err(|e| format!("Failed to read delta: {}", e))?;
+
+            // Merge into main JSONL
+            merge_delta_into_main(&local_jsonl, &delta_content)?;
+        }
+    }
+
+    // Download and restore settings
+    for file in &remote_files {
+        if file.name.starts_with("settings-") && file.name.ends_with(".zip") {
+            let zip_temp = temp_dir.join(&file.name);
+            download_file_from_drive(access_token, &file.id, &zip_temp)
+                .await?;
+
+            // Extract zip contents
+            extract_config_zip(&zip_temp, data_dir)?;
+        }
+    }
+
+    // Cleanup
+    let _ = fs::remove_dir_all(&temp_dir);
+
+    Ok(())
+}
+
+/// Extract config files from a zip archive
+pub fn extract_config_zip(zip_path: &Path, data_dir: &Path) -> Result<(), String> {
+    use zip::ZipArchive;
+
+    let file = fs::File::open(zip_path)
+        .map_err(|e| format!("Failed to open zip file: {}", e))?;
+
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Failed to read zip archive: {}", e))?;
+
+    for i in 0..archive.len() {
+        let mut file = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to read zip entry: {}", e))?;
+
+        let output_path = data_dir.join(file.name());
+
+        if file.is_dir() {
+            fs::create_dir_all(&output_path)
+                .map_err(|e| format!("Failed to create directory: {}", e))?;
+        } else {
+            if let Some(parent) = output_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create parent dir: {}", e))?;
+            }
+
+            let mut outfile = fs::File::create(&output_path)
+                .map_err(|e| format!("Failed to create output file: {}", e))?;
+
+            std::io::copy(&mut file, &mut outfile)
+                .map_err(|e| format!("Failed to extract file: {}", e))?;
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

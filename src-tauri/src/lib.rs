@@ -4798,15 +4798,41 @@ async fn get_sync_metadata(app: AppHandle) -> Result<sync::SyncMetadata, String>
 }
 
 #[tauri::command]
+async fn sync_perform_upload(app: AppHandle) -> Result<sync::SyncMetadata, String> {
+    let data_dir = app_data_directory(&app)?;
+    let token = sync::load_token(&data_dir)?;
+    let metadata = sync::load_metadata(&data_dir)?;
+    
+    let device_folder_id = metadata
+        .google_drive_folder_id
+        .ok_or("Device folder not configured")?;
+    
+    sync::perform_full_sync(&token.access_token, &data_dir, &device_folder_id)
+        .await
+}
+
+#[tauri::command]
+async fn sync_perform_download(app: AppHandle) -> Result<(), String> {
+    let data_dir = app_data_directory(&app)?;
+    let token = sync::load_token(&data_dir)?;
+    let metadata = sync::load_metadata(&data_dir)?;
+    
+    let device_folder_id = metadata
+        .google_drive_folder_id
+        .as_ref()
+        .ok_or("Device folder not configured")?
+        .clone();
+    
+    sync::download_and_merge_deltas(&token.access_token, &data_dir, &device_folder_id, &metadata)
+        .await
+}
+
+#[tauri::command]
 async fn upload_sync_profile(app: AppHandle) -> Result<String, String> {
     let data_dir = app_data_directory(&app)?;
     
     // Load current metadata
-    let mut metadata = sync::load_metadata(&data_dir)?;
-    metadata.last_sync_time = chrono::Local::now().to_rfc3339();
-    
-    // Save updated metadata
-    sync::save_metadata(&data_dir, &metadata)?;
+    let metadata = sync::load_metadata(&data_dir)?;
     
     let timestamp = chrono::Local::now().format("%Y-%m-%d-%H%M").to_string();
     let profile_name = format!("{}-{}", metadata.device_name, timestamp);
@@ -4815,14 +4841,19 @@ async fn upload_sync_profile(app: AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn check_cloud_updates(app: AppHandle) -> Result<Vec<String>, String> {
+async fn check_cloud_updates(app: AppHandle) -> Result<Vec<sync::DriveFile>, String> {
     let data_dir = app_data_directory(&app)?;
     let metadata = sync::load_metadata(&data_dir)?;
     
-    // Placeholder: In real implementation, this would check Google Drive
-    // For now, return empty list (no updates)
-    eprintln!("Checking for cloud updates for device: {}", metadata.device_name);
-    Ok(Vec::new())
+    // Check if we have token and device folder
+    let token = sync::load_token(&data_dir)?;
+    let device_folder_id = metadata
+        .google_drive_folder_id
+        .ok_or("Device folder not configured")?;
+    
+    // Get list of remote files
+    sync::list_drive_files(&token.access_token, &device_folder_id, None)
+        .await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -4939,6 +4970,8 @@ pub fn run() {
             sync_setup_folders,
             sync_list_remote_files,
             sync_get_device_name,
+            sync_perform_upload,
+            sync_perform_download,
             get_sync_device_name,
             get_sync_metadata,
             upload_sync_profile,
